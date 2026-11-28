@@ -2,7 +2,8 @@
 //!
 //! Runs `tailscale status --json` and nothing else: from a fixed list of absolute paths (never a
 //! PATH lookup, never a shell), with fixed arguments, a time limit and bounded output. Nothing is
-//! stored and no API key is involved.
+//! stored and no API key is involved. On macOS, if the app's binary gives no readable status, the
+//! same status is read from the app's local API on 127.0.0.1 (see [`localapi`]).
 //!
 //! The output is untrusted: other tailnet users choose their device names. Every string is cleaned
 //! of control and hidden characters and cut to length, addresses must parse, and the device list
@@ -21,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use crate::{clean, is_unsafe_char, HostTarget, TailscaleLabel};
+
+pub mod localapi;
 
 /// At most this many devices (this computer included) are reported.
 pub const MAX_DEVICES: usize = 4096;
@@ -309,7 +312,11 @@ static CACHE: StatusCache = StatusCache::new();
 /// The tailnet as the local Tailscale client sees it, at most [`CACHE_TTL`] old.
 pub async fn status() -> TailscaleStatus {
     let candidates = candidate_paths();
-    CACHE.get(CACHE_TTL, || status_with(&candidates, RunLimits::default())).await
+    #[cfg(target_os = "macos")]
+    let fallback = Some(localapi::Locations::macos());
+    #[cfg(not(target_os = "macos"))]
+    let fallback = None;
+    CACHE.get(CACHE_TTL, || status_with_fallback(&candidates, RunLimits::default(), fallback.as_ref())).await
 }
 
 /// What the last status said, for logging changes only.
@@ -342,9 +349,56 @@ fn log_status(status: &TailscaleStatus) {
 
 /// [`status`] with the candidate paths and limits given (tests). Not cached.
 pub async fn status_with(candidates: &[PathBuf], limits: RunLimits) -> TailscaleStatus {
-    let status = read_status(candidates, limits).await;
+    status_with_fallback(candidates, limits, None).await
+}
+
+/// [`status_with`], then, if that gave no usable status for a reason the local API could get
+/// around, the local API at the given locations (macOS). Not cached.
+pub async fn status_with_fallback(
+    candidates: &[PathBuf],
+    limits: RunLimits,
+    fallback: Option<&localapi::Locations>,
+) -> TailscaleStatus {
+    let mut status = read_status(candidates, limits).await;
+    if let Some(locations) = fallback {
+        // Logged out or turned off is a real answer; anything else may be the app's binary not
+        // acting as a command line when another app starts it.
+        if matches!(status.reason, Some(Reason::Error | Reason::NotInstalled | Reason::NotRunning)) {
+            if let Some(better) = read_local_api(locations, limits).await {
+                status = better;
+            }
+        }
+    }
     log_status(&status);
     status
+}
+
+/// The status from the local API, if its endpoint is found and it answers with a readable status.
+async fn read_local_api(locations: &localapi::Locations, limits: RunLimits) -> Option<TailscaleStatus> {
+    let Some(endpoint) = localapi::find(locations) else {
+        tracing::debug!("tailscale: no local API endpoint found");
+        return None;
+    };
+    match localapi::fetch_status(&endpoint, limits.timeout, limits.max_stdout).await {
+        Ok(body) => match parse_status(&body) {
+            Some(status) => {
+                tracing::info!(port = endpoint.port, "tailscale: status read through the app's local API");
+                Some(status)
+            }
+            None => {
+                tracing::info!(
+                    port = endpoint.port,
+                    bytes = body.len(),
+                    "tailscale: the local API's answer is not a readable status"
+                );
+                None
+            }
+        },
+        Err(error) => {
+            tracing::info!(port = endpoint.port, ?error, "tailscale: the local API gave no status");
+            None
+        }
+    }
 }
 
 async fn read_status(candidates: &[PathBuf], limits: RunLimits) -> TailscaleStatus {
@@ -717,6 +771,50 @@ mod tests {
 
     fn find<'a>(status: &'a TailscaleStatus, name: &str) -> &'a Device {
         status.devices.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("{name} missing"))
+    }
+
+    /// No usable client binary, but the App Store app's local API answers: its status is used. A
+    /// local API that refuses leaves the original reason in place.
+    #[tokio::test]
+    async fn falls_back_to_the_local_api() {
+        use tokio::io::AsyncWriteExt as _;
+        async fn serve(reply: Vec<u8>) -> u16 {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                }
+                s.write_all(&reply).await.unwrap();
+            });
+            port
+        }
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        let dir = std::env::temp_dir().join(format!("rc-ts-fallback-{}", r.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let locations = localapi::Locations { macsys_dir: dir.join("no-macsys"), app_store_dir: Some(dir.clone()) };
+
+        let mut ok = b"HTTP/1.0 200 OK\r\n\r\n".to_vec();
+        ok.extend_from_slice(FIXTURE.as_bytes());
+        let port = serve(ok).await;
+        std::fs::write(dir.join(format!("sameuserproof-{port}-tok")), "").unwrap();
+        let status = status_with_fallback(&[], RunLimits::default(), Some(&locations)).await;
+        assert!(status.available, "{status:?}");
+        assert_eq!(status.devices.len(), 9);
+        std::fs::remove_file(dir.join(format!("sameuserproof-{port}-tok"))).unwrap();
+
+        let port = serve(b"HTTP/1.0 403 Forbidden\r\n\r\n".to_vec()).await;
+        std::fs::write(dir.join(format!("sameuserproof-{port}-tok")), "").unwrap();
+        let status = status_with_fallback(&[], RunLimits::default(), Some(&locations)).await;
+        assert_eq!(status.reason, Some(Reason::NotInstalled));
+        // Without a fallback (Windows, Linux) nothing is tried.
+        assert_eq!(status_with(&[], RunLimits::default()).await.reason, Some(Reason::NotInstalled));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
