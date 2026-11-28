@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ironrdp_server::{
-    BitmapUpdate, Credentials, DesktopSize, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat, RdpServer,
-    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, TlsIdentityCtx,
+    BitmapUpdate, Credentials, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat,
+    RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult, TlsIdentityCtx,
 };
 use rc_rdp::RdpConfig;
 use rc_types::{session_channels, ErrorKind, MouseButton, SessionError, SessionEvent, SessionHandle, SessionInput};
@@ -47,7 +47,7 @@ struct Updates {
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for Updates {
-    async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         // Repaint periodically: an update sent before the client finished activating is dropped.
         if self.sent {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -82,7 +82,7 @@ impl RdpServerDisplay for Handler {
         DesktopSize { width: WIDTH, height: HEIGHT }
     }
 
-    async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
+    async fn updates(&mut self, _ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         Ok(Box::new(Updates { sent: false }))
     }
 }
@@ -258,8 +258,9 @@ async fn tls_login_paints_correct_colours_and_sends_input() {
         "Released { code: 30, extended: false }",
         "Pressed { code: 72, extended: true }",
         "Move { x: 100, y: 50 }",
-        "LeftPressed",
-        "LeftReleased",
+        // ironrdp-server 0.14 reports a button with the pointer position it arrived with.
+        "Button { x: 100, y: 50, button: Left, pressed: true }",
+        "Button { x: 100, y: 50, button: Left, pressed: false }",
         "VerticalScroll { value: 120 }",
     ];
     let mut log = Vec::new();

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use rc_tunnel::{open, TunnelConfig};
 use rc_types::ErrorKind;
-use russh::server::{self, Auth, Msg, Session};
-use russh::Channel;
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
+use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -33,22 +33,25 @@ impl server::Handler for SshHandler {
         port: u32,
         _originator: &str,
         _originator_port: u32,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         let Ok(mut target) = TcpStream::connect((host, port as u16)).await else {
-            return Ok(false);
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
         };
+        reply.accept().await;
         tokio::spawn(async move {
             let mut stream = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
         });
-        Ok(true)
+        Ok(())
     }
 }
 
 /// Start the mock SSH server; returns its port.
 async fn start_ssh() -> u16 {
-    let key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
+    let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
     let config = Arc::new(server::Config {
         keys: vec![key],
         auth_rejection_time: std::time::Duration::from_millis(10),

@@ -20,8 +20,8 @@ getrandom = "0.3"
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_System_Com"] }
 
 [dev-dependencies]
-anyhow.workspace = true
 async-trait = "0.1.92"
-ironrdp-server = { version = "0.13", default-features = false, features = ["helper"] }
+# Same pinned git rev as rc-rdp (see the note there): 0.14 is not on crates.io yet.
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "b13befa0db86f48f523a0b2b007e399f9811e0ec", default-features = false, features = ["helper"] }
 rcgen = "0.14.10"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
