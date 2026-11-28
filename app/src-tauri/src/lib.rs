@@ -545,6 +545,11 @@ async fn run_vnc(connection: Connection, password: String, pinned: Option<String
 // So such a host is resolved once, every address must be a Tailscale address, and the session
 // connects to exactly those addresses: no second lookup. TLS (SNI, the CredSSP name), messages and
 // the saved pins still use the host as typed.
+//
+// The address range alone isn't enough: with Tailscale off, 100.x goes out the default gateway
+// (hotel Wi-Fi, an ISP's carrier-grade NAT), and a rogue LAN DNS server can answer a MagicDNS
+// name with a 100.x address. So the local Tailscale client must be running and connected, and
+// every address must belong to a device it lists in my tailnet (not this computer itself).
 
 /// The host as an IP address, if it is one (IPv6 with or without brackets).
 fn host_ip(host: &str) -> Option<IpAddr> {
@@ -562,35 +567,74 @@ fn is_tailscale_host(host: &str, suffix: Option<&str>) -> bool {
     }
 }
 
-/// Whether the tailnet's own MagicDNS suffix is needed to decide: a dotted name not already in
-/// `*.ts.net`. Other hosts never cost a run of the Tailscale client.
-fn needs_tailnet_suffix(host: &str) -> bool {
+/// Whether the local Tailscale client must be asked to decide: a Tailscale address, or a dotted
+/// name (it may be a MagicDNS name). Other hosts (plain addresses, single-label names) never cost
+/// a run of the Tailscale client.
+fn needs_tailscale_status(host: &str) -> bool {
     let host = host.trim();
-    host_ip(host).is_none() && host.contains('.') && !rc_discover::tailscale::in_magic_dns_domain(host, None)
+    match host_ip(host) {
+        Some(ip) => rc_discover::tailscale::is_tailscale_ip(ip),
+        None => host.contains('.'),
+    }
+}
+
+/// The addresses of the devices the local client lists in my tailnet, this computer excluded.
+fn tailnet_peer_addresses(status: &rc_discover::tailscale::TailscaleStatus) -> Vec<IpAddr> {
+    status
+        .devices
+        .iter()
+        .filter(|d| !d.is_self)
+        .flat_map(|d| [d.ipv4.as_deref(), d.ipv6.as_deref()])
+        .flatten()
+        .filter_map(|a| a.parse().ok())
+        .collect()
 }
 
 /// Where to connect for `host`: `None` for a host not reached through Tailscale (it is resolved as
-/// usual), else the addresses it resolved to, every one a Tailscale address. `resolve` looks a
-/// name up (the system resolver; tests inject one). An address outside Tailscale's ranges stops
-/// the connection with [`ErrorKind::NotTailscale`].
+/// usual), else the addresses it resolved to, every one the address of a device in my tailnet.
+/// `status` is the local Tailscale client's view; `resolve` looks a name up (the system resolver;
+/// tests inject one). Tailscale not connected, or an address that isn't one of my tailnet's
+/// devices, stops the connection with [`ErrorKind::NotTailscale`].
 async fn check_tailscale_route<R, F>(
     host: &str,
     port: u16,
-    suffix: Option<&str>,
+    status: &rc_discover::tailscale::TailscaleStatus,
     resolve: R,
 ) -> Result<Option<Vec<SocketAddr>>, SessionError>
 where
     R: FnOnce(String, u16) -> F,
     F: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
 {
-    if !is_tailscale_host(host, suffix) {
+    if !is_tailscale_host(host, status.magic_dns_suffix.as_deref()) {
         return Ok(None);
     }
+    let host = host.trim();
+    if !status.available {
+        return Err(SessionError::new(
+            ErrorKind::NotTailscale,
+            format!(
+                "{host} is reached through Tailscale, but Tailscale isn't running and connected on this computer. \
+                 The connection was stopped so it can't reach a different machine."
+            ),
+        ));
+    }
+    let peers = tailnet_peer_addresses(status);
+    let not_a_peer = |ip: IpAddr| {
+        SessionError::new(
+            ErrorKind::NotTailscale,
+            format!(
+                "{ip} isn't a device in your tailnet as Tailscale on this computer sees it. The connection was stopped \
+                 so it can't reach a different machine."
+            ),
+        )
+    };
     if let Some(ip) = host_ip(host) {
-        // A Tailscale address needs no lookup.
+        // A Tailscale address needs no lookup, but it must be one of my devices.
+        if !peers.contains(&ip) {
+            return Err(not_a_peer(ip));
+        }
         return Ok(Some(vec![SocketAddr::new(ip, port)]));
     }
-    let host = host.trim();
     let addrs = resolve(host.to_owned(), port)
         .await
         .map_err(|e| SessionError::new(ErrorKind::Unreachable, format!("cannot resolve {host}: {e}")))?;
@@ -607,19 +651,21 @@ where
             ),
         ));
     }
-    info!(host, addresses = ?addrs, "Tailscale host resolved to Tailscale addresses");
+    if let Some(stranger) = addrs.iter().find(|a| !peers.contains(&a.ip())) {
+        return Err(not_a_peer(stranger.ip()));
+    }
+    info!(host, addresses = ?addrs, "Tailscale host resolved to my tailnet's addresses");
     Ok(Some(addrs))
 }
 
-/// [`check_tailscale_route`] with the system resolver, reading the tailnet's MagicDNS suffix from
-/// the local Tailscale client only when it matters.
+/// [`check_tailscale_route`] with the system resolver and the local Tailscale client's status,
+/// read only when the host may be a Tailscale host.
 async fn tailscale_route(host: &str, port: u16) -> Result<Option<Vec<SocketAddr>>, SessionError> {
-    let suffix = if needs_tailnet_suffix(host) {
-        rc_discover::tailscale::status().await.magic_dns_suffix
-    } else {
-        None
-    };
-    check_tailscale_route(host, port, suffix.as_deref(), |name, port| async move {
+    if !needs_tailscale_status(host) {
+        return Ok(None);
+    }
+    let status = rc_discover::tailscale::status().await;
+    check_tailscale_route(host, port, &status, |name, port| async move {
         tokio::net::lookup_host((name.as_str(), port)).await.map(Iterator::collect)
     })
     .await
@@ -1272,6 +1318,46 @@ mod tests {
         }
     }
 
+    /// A connected tailnet as the local client would report it: this computer at 100.64.0.1, and
+    /// one peer device per address in `peers`.
+    fn tailnet(suffix: Option<&str>, peers: &[&str]) -> rc_discover::tailscale::TailscaleStatus {
+        let device = |i: usize, addr: &str, is_self: bool| {
+            let ip: IpAddr = addr.parse().unwrap();
+            rc_discover::tailscale::Device {
+                id: format!("n{i}"),
+                name: format!("device-{i}"),
+                dns_name: None,
+                os: Some("windows".into()),
+                ipv4: ip.is_ipv4().then(|| addr.to_owned()),
+                ipv6: ip.is_ipv6().then(|| addr.to_owned()),
+                online: true,
+                last_seen: None,
+                tags: Vec::new(),
+                is_self,
+            }
+        };
+        let mut devices = vec![device(0, "100.64.0.1", true)];
+        devices.extend(peers.iter().enumerate().map(|(i, a)| device(i + 1, a, false)));
+        rc_discover::tailscale::TailscaleStatus {
+            available: true,
+            reason: None,
+            detail: None,
+            tailnet: suffix.map(str::to_owned),
+            magic_dns_suffix: suffix.map(str::to_owned),
+            self_name: Some("device-0".into()),
+            devices,
+        }
+    }
+
+    /// The local client says Tailscale isn't running.
+    fn tailscale_off() -> rc_discover::tailscale::TailscaleStatus {
+        rc_discover::tailscale::TailscaleStatus {
+            available: false,
+            reason: Some(rc_discover::tailscale::Reason::NotRunning),
+            ..tailnet(None, &[])
+        }
+    }
+
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
     }
@@ -1279,18 +1365,20 @@ mod tests {
     #[test]
     fn a_magicdns_name_resolving_outside_tailscale_is_refused() {
         let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let net = tailnet(None, &["100.64.0.2"]);
         for host in ["studio-mac.example.ts.net", "Studio-Mac.Example.TS.net.", "pc.other-tailnet.ts.net"] {
-            let error = block_on(check_tailscale_route(host, 3389, None, fake_resolver(&["100.64.0.2", "10.0.0.2"], &lookups)))
+            let error = block_on(check_tailscale_route(host, 3389, &net, fake_resolver(&["100.64.0.2", "10.0.0.2"], &lookups)))
                 .unwrap_err();
             assert_eq!(error.kind, ErrorKind::NotTailscale, "{host}");
             assert!(error.detail.contains("resolved to 10.0.0.2, which isn't a Tailscale address"), "{}", error.detail);
             assert_eq!(UiError::from(&error).kind, "not_tailscale");
         }
         // A name in the tailnet's own MagicDNS domain, given by the local client.
+        let net = tailnet(Some("corp.example"), &["fd7a:115c:a1e0::5"]);
         let error = block_on(check_tailscale_route(
             "pc.corp.example",
             5900,
-            Some("corp.example"),
+            &net,
             fake_resolver(&["fd7a:115c:a1e0::5", "2001:db8::5"], &lookups),
         ))
         .unwrap_err();
@@ -1301,10 +1389,11 @@ mod tests {
     #[test]
     fn a_magicdns_name_resolving_inside_tailscale_connects_to_those_addresses() {
         let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let net = tailnet(None, &["100.64.0.2", "fd7a:115c:a1e0::2"]);
         let route = block_on(check_tailscale_route(
             "studio-mac.example.ts.net",
             22,
-            None,
+            &net,
             fake_resolver(&["100.64.0.2", "fd7a:115c:a1e0::2"], &lookups),
         ))
         .unwrap();
@@ -1316,45 +1405,85 @@ mod tests {
     }
 
     #[test]
-    fn a_tailscale_address_is_used_as_is() {
+    fn a_tailscale_address_of_my_device_is_used_as_is() {
         let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let net = tailnet(None, &["100.64.0.2", "fd7a:115c:a1e0::2"]);
         for (host, expected) in [
             ("100.64.0.2", "100.64.0.2:3389"),
             ("fd7a:115c:a1e0::2", "[fd7a:115c:a1e0::2]:3389"),
             ("[fd7a:115c:a1e0::2]", "[fd7a:115c:a1e0::2]:3389"),
         ] {
-            let route = block_on(check_tailscale_route(host, 3389, None, fake_resolver(&["10.0.0.1"], &lookups))).unwrap();
+            let route = block_on(check_tailscale_route(host, 3389, &net, fake_resolver(&["10.0.0.1"], &lookups))).unwrap();
             assert_eq!(route, Some(vec![expected.parse().unwrap()]), "{host}");
         }
         assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0, "no lookup for an address");
     }
 
+    /// With Tailscale off, 100.x goes out the default gateway and DNS may lie: both are refused.
+    #[test]
+    fn tailscale_hosts_are_refused_when_tailscale_is_off() {
+        let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for host in ["100.64.0.2", "fd7a:115c:a1e0::2", "studio-mac.example.ts.net"] {
+            let error =
+                block_on(check_tailscale_route(host, 3389, &tailscale_off(), fake_resolver(&["100.64.0.2"], &lookups)))
+                    .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::NotTailscale, "{host}");
+            assert!(error.detail.contains("isn't running and connected"), "{}", error.detail);
+        }
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing is looked up");
+    }
+
+    /// An address in Tailscale's ranges that isn't one of my devices (carrier-grade NAT space, a
+    /// rogue DNS answer, this computer itself) is refused.
+    #[test]
+    fn tailscale_addresses_outside_my_tailnet_are_refused() {
+        let net = tailnet(None, &["100.64.0.2"]);
+        let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for host in ["100.64.0.9", "100.64.0.1", "fd7a:115c:a1e0::9"] {
+            let error = block_on(check_tailscale_route(host, 3389, &net, fake_resolver(&[], &lookups))).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::NotTailscale, "{host}");
+            assert!(error.detail.contains("isn't a device in your tailnet"), "{}", error.detail);
+        }
+        let error = block_on(check_tailscale_route(
+            "studio-mac.example.ts.net",
+            3389,
+            &net,
+            fake_resolver(&["100.64.0.2", "100.64.0.5"], &lookups),
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotTailscale);
+        assert!(error.detail.contains("100.64.0.5 isn't a device in your tailnet"), "{}", error.detail);
+    }
+
     #[test]
     fn other_hosts_are_not_affected() {
         let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        for host in ["10.0.0.5", "pc.example.com", "studio-mac", "pc.local", "100.128.0.1", "ts.net", "pc.ts.net.example.com"] {
-            let route =
-                block_on(check_tailscale_route(host, 3389, Some("example.ts.net"), fake_resolver(&["10.0.0.5"], &lookups)))
-                    .unwrap();
-            assert_eq!(route, None, "{host}");
+        for net in [tailnet(Some("example.ts.net"), &[]), tailscale_off()] {
+            for host in ["10.0.0.5", "pc.example.com", "studio-mac", "pc.local", "100.128.0.1", "ts.net", "pc.ts.net.example.com"] {
+                let route = block_on(check_tailscale_route(host, 3389, &net, fake_resolver(&["10.0.0.5"], &lookups))).unwrap();
+                assert_eq!(route, None, "{host}");
+            }
         }
         assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0, "resolved later, as before");
-        // The tailnet's suffix is only read for dotted names outside *.ts.net.
-        assert!(needs_tailnet_suffix("pc.corp.example"));
-        for host in ["studio-mac.example.ts.net", "100.64.0.2", "10.0.0.5", "studio-mac", "fd7a:115c:a1e0::2"] {
-            assert!(!needs_tailnet_suffix(host), "{host}");
+        // The local client is only asked about Tailscale addresses and dotted names.
+        for host in ["pc.corp.example", "studio-mac.example.ts.net", "100.64.0.2", "fd7a:115c:a1e0::2"] {
+            assert!(needs_tailscale_status(host), "{host}");
+        }
+        for host in ["10.0.0.5", "studio-mac", "100.128.0.1", "2001:db8::1"] {
+            assert!(!needs_tailscale_status(host), "{host}");
         }
     }
 
     #[test]
     fn a_failed_lookup_of_a_magicdns_name_is_unreachable() {
-        let error = block_on(check_tailscale_route("gone.example.ts.net", 3389, None, |_, _| {
+        let net = tailnet(None, &["100.64.0.2"]);
+        let error = block_on(check_tailscale_route("gone.example.ts.net", 3389, &net, |_, _| {
             std::future::ready(Err(std::io::Error::other("no such host")))
         }))
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unreachable);
         let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let error = block_on(check_tailscale_route("empty.example.ts.net", 3389, None, fake_resolver(&[], &lookups))).unwrap_err();
+        let error = block_on(check_tailscale_route("empty.example.ts.net", 3389, &net, fake_resolver(&[], &lookups))).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unreachable);
     }
 

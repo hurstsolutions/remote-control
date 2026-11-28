@@ -118,12 +118,18 @@ fn txt_value(data: &[u8], key: &str) -> Option<String> {
     None
 }
 
+/// A random, non-zero query ID from the OS (as for NetBIOS), so an off-path sender can't guess it.
 fn transaction_id(ip: Ipv4Addr) -> u16 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    (u32::from(ip) ^ nanos) as u16 | 1
+    let mut b = [0u8; 2];
+    if getrandom::fill(&mut b).is_err() {
+        // No OS randomness: still a varying ID, and the reply's source address is checked anyway.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        return (u32::from(ip) ^ nanos) as u16 | 1;
+    }
+    u16::from_be_bytes(b) | 1
 }
 
 /// Build the reply a Mac with Screen Sharing on would send (used by tests): the reverse PTR, the

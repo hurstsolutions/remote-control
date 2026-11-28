@@ -360,33 +360,35 @@ struct Reader<'a, R> {
 }
 
 /// A copy of what the window has been sent, to skip blocks a server resends unchanged.
+/// One 64-bit hash per `DIFF_TILE` block (about 0.5 MiB at the 16384x16384 maximum, instead of a
+/// second full copy of the framebuffer). A hash collision only leaves a block of the server's own
+/// picture undrawn until it changes again.
 struct Shown {
-    w: usize,
-    data: Vec<u8>,
+    cols: usize,
+    /// `None` until the block has been sent once.
+    tiles: Vec<Option<u64>>,
 }
 
 impl Shown {
-    /// Alpha 0 never occurs in the framebuffer (always opaque), so every block counts as changed
-    /// until it has been sent once.
     fn new(w: usize, h: usize) -> Self {
-        Shown { w, data: vec![0; w * h * 4] }
+        let cols = w.div_ceil(DIFF_TILE);
+        Shown { cols, tiles: vec![None; cols * h.div_ceil(DIFF_TILE)] }
     }
 
-    /// Compare a block (inside the framebuffer) with what was sent; if it differs, record the
-    /// new contents and return true.
-    fn update(&mut self, fb: &Framebuffer, x: usize, y: usize, w: usize, h: usize) -> bool {
-        let mut changed = false;
-        for row in y..y + h {
-            let off = (row * self.w + x) * 4;
-            let src = fb.row(x, row, w);
-            let dst = &mut self.data[off..off + w * 4];
-            if changed {
-                dst.copy_from_slice(src);
-            } else if dst != src {
-                dst.copy_from_slice(src);
-                changed = true;
-            }
+    /// Hash the whole block whose top-left corner is (tx, ty) (clipped to the framebuffer); if it
+    /// differs from what was last sent, record it and return true.
+    fn update(&mut self, fb: &Framebuffer, tx: usize, ty: usize) -> bool {
+        use std::hash::Hasher as _;
+        let w = DIFF_TILE.min(fb.width() - tx);
+        let h = DIFF_TILE.min(fb.height() - ty);
+        let mut hasher = std::hash::DefaultHasher::new();
+        for row in ty..ty + h {
+            hasher.write(fb.row(tx, row, w));
         }
+        let hash = Some(hasher.finish());
+        let slot = &mut self.tiles[(ty / DIFF_TILE) * self.cols + tx / DIFF_TILE];
+        let changed = *slot != hash;
+        *slot = hash;
         changed
     }
 }
@@ -513,8 +515,10 @@ impl<R: AsyncRead + Unpin> Reader<'_, R> {
             let mut run: Option<usize> = None;
             let mut tx = x - x % DIFF_TILE;
             while tx < x_end {
-                let (x0, x1) = (tx.max(x), (tx + DIFF_TILE).min(x_end));
-                if self.shown.update(&self.fb, x0, y0, x1 - x0, y1 - y0) {
+                let x0 = tx.max(x);
+                // Every framebuffer change goes through here with its own rectangle, so the part
+                // of the block outside this rectangle already matches what was sent.
+                if self.shown.update(&self.fb, tx, ty) {
                     run.get_or_insert(x0);
                 } else if let Some(start) = run.take() {
                     self.emit_band(start, y0, x0 - start, y1 - y0).await?;

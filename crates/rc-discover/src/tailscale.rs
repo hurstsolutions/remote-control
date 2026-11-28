@@ -342,9 +342,7 @@ fn log_status(status: &TailscaleStatus) {
         (false, true) => tracing::info!(reason = ?status.reason, detail = ?status.detail, "tailscale: not available"),
         (false, false) => tracing::debug!(reason = ?status.reason, detail = ?status.detail, "tailscale: not available"),
     }
-    if status.available {
-        tracing::debug!(devices = ?status.devices, "tailscale: devices");
-    }
+    // Device names and addresses stay out of the log: logs get pasted into chats and issues.
 }
 
 /// [`status`] with the candidate paths and limits given (tests). Not cached.
