@@ -20,3 +20,22 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 strip = true
+
+# ironrdp-server comes from a pinned IronRDP git rev (dev-dependency only, see crates/rc-rdp/Cargo.toml).
+# Its path dependencies would otherwise also come from git and build a second, type-incompatible copy
+# of every ironrdp crate the client uses. That rev is the commit these crates.io versions were
+# published from, so point those shared crates back at crates.io: one copy of each.
+[patch."https://github.com/Devolutions/IronRDP"]
+ironrdp-async = "=0.12.0"
+ironrdp-bulk = "=0.2.0"
+ironrdp-cliprdr = "=0.9.0"
+ironrdp-connector = "=0.12.0"
+ironrdp-core = "=0.3.1"
+ironrdp-displaycontrol = "=0.10.0"
+ironrdp-dvc = "=0.10.0"
+ironrdp-error = "=0.2.1"
+ironrdp-graphics = "=0.11.0"
+ironrdp-pdu = "=0.11.0"
+ironrdp-rdpei = "=0.3.0"
+ironrdp-svc = "=0.10.0"
+ironrdp-tokio = "=0.12.0"

@@ -13,7 +13,7 @@ use std::time::Duration;
 use rc_types::{ErrorKind, IdentityKind, SessionError};
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::ssh_key::{HashAlg, PublicKey};
-use russh::keys::{Algorithm, EcdsaCurve};
+use russh::keys::{Algorithm, EcdsaCurve, PublicKeyOrCertificate};
 use russh::{ChannelStream, Disconnect, MethodKind, Preferred};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
@@ -66,7 +66,17 @@ struct Handler {
 impl client::Handler for Handler {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
+    /// russh has verified the key-exchange signature with this key before calling us.
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        let key: &PublicKey = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key,
+            // We pin the host key itself and trust no certificate authority. Host certificates are
+            // never offered (`host_key_certificates` is empty), so one arriving here is refused.
+            PublicKeyOrCertificate::Certificate(_) => {
+                warn!("SSH server presented a host certificate, which this client does not accept");
+                return Ok(false);
+            }
+        };
         let fingerprint = hex(key.fingerprint(HashAlg::Sha256).as_bytes());
         info!(%fingerprint, algorithm = %key.algorithm(), "SSH host key");
         if let Ok(mut seen) = self.seen.lock() {
@@ -100,6 +110,8 @@ const COMPRESSION: &[russh::compression::Name] = &[russh::compression::NONE];
 fn preferred() -> Preferred {
     Preferred {
         key: Cow::Borrowed(HOST_KEY_ALGORITHMS),
+        // No OpenSSH host certificates: the host key is pinned directly (see `check_server_key`).
+        host_key_certificates: Cow::Borrowed(&[]),
         compression: Cow::Borrowed(COMPRESSION),
         ..Preferred::DEFAULT
     }
@@ -293,6 +305,11 @@ mod tests {
         // Excludes SHA-1 `ssh-rsa`, and RSA altogether since it is compiled out of our russh build.
         assert!(!preferred.key.iter().any(|a| matches!(a, Algorithm::Rsa { .. })));
         assert_eq!(preferred.key.first(), Some(&Algorithm::Ed25519));
+    }
+
+    #[test]
+    fn host_certificates_are_not_offered() {
+        assert!(preferred().host_key_certificates.is_empty());
     }
 
     #[test]

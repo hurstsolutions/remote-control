@@ -7,17 +7,17 @@ edition.workspace = true
 rc-types = { path = "../rc-types" }
 tokio = { workspace = true }
 tracing = { workspace = true }
-ironrdp-connector = "0.10"
-ironrdp-session = "0.11"
-ironrdp-tokio = { version = "0.10", features = ["reqwest"] }
-ironrdp-pdu = "0.9"
-ironrdp-core = "0.2"
-ironrdp-graphics = "0.9"
-ironrdp-input = "0.7"
-ironrdp-cliprdr = "0.7"
-ironrdp-dvc = "0.8"
-ironrdp-displaycontrol = "0.8"
-ironrdp-svc = "0.8"
+ironrdp-connector = "0.12"
+ironrdp-session = "0.13"
+ironrdp-tokio = { version = "0.12", features = ["reqwest"] }
+ironrdp-pdu = "0.11"
+ironrdp-core = "0.3"
+ironrdp-graphics = "0.11"
+ironrdp-input = "0.9"
+ironrdp-cliprdr = "0.9"
+ironrdp-dvc = "0.10"
+ironrdp-displaycontrol = "0.10"
+ironrdp-svc = "0.10"
 sha2 = "0.10"
 x509-cert = { version = "0.2", features = ["std"] }
 # Our own TLS setup (not ironrdp-tls): it verifies handshake signatures so the certificate pin holds.
@@ -25,9 +25,13 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 zeroize = "1"
 
 [dev-dependencies]
-anyhow.workspace = true
 async-trait = "0.1.92"
-ironrdp-server = { version = "0.13", default-features = false, features = ["helper"] }
+# ironrdp-server 0.14 (needs ironrdp-connector 0.12) is not on crates.io yet; 0.13 needs connector
+# 0.10, whose exact picky pins clash with russh >= 0.57. Test-only, so it comes from git, pinned to
+# the IronRDP "chore(release): prepare for publishing" commit the crates.io versions above came from,
+# so its sources match them. The [patch] in the workspace Cargo.toml points the ironrdp crates it
+# shares with rc-rdp back at crates.io (one copy each). Move to crates.io once 0.14 is released.
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "b13befa0db86f48f523a0b2b007e399f9811e0ec", default-features = false, features = ["helper"] }
 rcgen = "0.14.10"
 aws-lc-rs = "1"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

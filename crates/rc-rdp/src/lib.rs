@@ -31,7 +31,7 @@ use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::nego::{ConnectionConfirm, SecurityProtocol};
 use ironrdp_pdu::x224::X224;
 use ironrdp_session::image::DecodedImage;
-use ironrdp_session::{fast_path, ActiveStage, ActiveStageBuilder, ActiveStageOutput, SessionError as RdpSessionError};
+use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, SessionError as RdpSessionError};
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use ironrdp_tokio::{
     single_sequence_step, single_sequence_step_read, split_tokio_framed, FramedWrite as _,
@@ -265,6 +265,10 @@ async fn connect(
         None,
     )
     .await
+    .map_err(|e| connector_error("sign-in", &e))?
+    // A Server Redirection PDU would send us to another host that this session's certificate pin
+    // and NLA checks never covered: refuse it (the connector turns it into an error).
+    .into_connected()
     .map_err(|e| connector_error("sign-in", &e))?;
 
     Ok((connection, framed))
@@ -326,7 +330,7 @@ async fn negotiate(
         }
         buf.clear();
         let written = connector
-            .step(&pdu, &mut buf)
+            .step(&pdu, framed.last_read_at(), &mut buf)
             .map_err(|e| connector_error("security negotiation", &e))?;
         if let Some(size) = written.size() {
             framed.write_all(&buf.filled()[..size]).await.map_err(|e| {
@@ -387,7 +391,7 @@ fn build_connector(
     clip_tx: &mpsc::UnboundedSender<ClipEvent>,
     local_text: &Arc<Mutex<String>>,
 ) -> Result<ironrdp_connector::ClientConnector, SessionError> {
-    use ironrdp_pdu::rdp::capability_sets::{client_codecs_capabilities, MajorPlatformType};
+    use ironrdp_pdu::rdp::capability_sets::{client_codecs_capabilities, MajorPlatformType, RailSupportLevel};
     use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 
     let codecs = client_codecs_capabilities(&[]).map_err(|e| SessionError::new(ErrorKind::Other, e))?;
@@ -411,7 +415,9 @@ fn build_connector(
         // man in the middle pick it, skip CredSSP and receive the password in the Client Info PDU.
         enable_tls: !config.nla,
         enable_credssp: config.nla,
-        keyboard_type: ironrdp_pdu::gcc::KeyboardType::IbmEnhanced,
+        // Standard RDP Security (no TLS at all) stays off on every path.
+        enable_standard_rdp_security: false,
+        keyboard_type: ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: 0,
         keyboard_functional_keys_count: 12,
@@ -422,6 +428,17 @@ fn build_connector(
             height: u16::try_from(height).unwrap_or(config.height),
         },
         desktop_scale_factor: config.scale_factor,
+        monitor_layout: None,
+        monitor_extended_layout: None,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        relative_mouse_input: false,
+        // What ironrdp-connector 0.10 always sent.
+        connection_type: ironrdp_pdu::gcc::ConnectionType::Lan,
+        remote_application_mode: false,
+        rail_support_level: RailSupportLevel::empty(),
+        support_dyn_vc_gfx_protocol: false,
         bitmap: Some(ironrdp_connector::BitmapConfig {
             color_depth: 32,
             lossy_compression: true,
@@ -436,6 +453,7 @@ fn build_connector(
         enable_server_pointer: true,
         autologon: true,
         enable_audio_playback: false,
+        enable_audio_capture: false,
         request_data: None,
         pointer_software_rendering: false,
         multitransport_flags: None,
@@ -512,7 +530,7 @@ async fn active(
                     Err(_) if closing => return Ok(()),
                     Err(e) => return Err(SessionError::new(ErrorKind::Disconnected, format!("connection lost: {e}"))),
                 };
-                stage.process(&mut image, action, &payload).map_err(|e| session_error("processing server data", &e))?
+                stage.process(&mut image, action, &payload, reader.last_read_at()).map_err(|e| session_error("processing server data", &e))?
             }
             message = input.recv() => {
                 let Some(message) = message else {
@@ -634,28 +652,34 @@ async fn active(
                                 SessionError::new(ErrorKind::Disconnected, format!("connection lost: {e}"))
                             })?;
                         }
+                        if let ConnectionActivationState::Redirected { .. } = activation.connection_activation_state() {
+                            return Err(redirection_refused());
+                        }
                         if let ConnectionActivationState::Finalized {
                             desktop_size,
                             share_id,
                             enable_server_pointer,
                             pointer_software_rendering,
+                            static_channel_chunk_size,
+                            ..
                         } = activation.connection_activation_state()
                         {
                             info!(width = desktop_size.width, height = desktop_size.height, "desktop reactivated");
                             image = desktop_image(desktop_size.width, desktop_size.height)?;
-                            stage.set_fastpath_processor(
-                                fast_path::ProcessorBuilder {
-                                    io_channel_id: activation.io_channel_id(),
-                                    user_channel_id: activation.user_channel_id(),
-                                    share_id,
-                                    enable_server_pointer,
-                                    pointer_software_rendering,
-                                    bulk_decompressor: None,
-                                }
-                                .build(),
-                            );
-                            stage.set_share_id(share_id);
-                            stage.set_enable_server_pointer(enable_server_pointer);
+                            // Rebuilds the fast-path processor and sets the share ID and pointer mode.
+                            if !stage.reactivate(
+                                activation.io_channel_id(),
+                                activation.user_channel_id(),
+                                share_id,
+                                enable_server_pointer,
+                                pointer_software_rendering,
+                                static_channel_chunk_size,
+                            ) {
+                                return Err(SessionError::new(
+                                    ErrorKind::Protocol,
+                                    "reactivation: the server negotiated an invalid static channel chunk size",
+                                ));
+                            }
                             let _ = events
                                 .send(SessionEvent::Resized {
                                     width: desktop_size.width,
@@ -666,7 +690,19 @@ async fn active(
                         }
                     }
                 }
-                ActiveStageOutput::MultitransportRequest(_) | ActiveStageOutput::AutoDetect(_) => {}
+                ActiveStageOutput::ServerRedirection(_) => return Err(redirection_refused()),
+                // Not used by this client: no multitransport, RemoteApp, monitor layouts or
+                // auto-reconnect (the cookie is a credential and is deliberately not kept).
+                ActiveStageOutput::MultitransportRequest(_)
+                | ActiveStageOutput::AutoDetect(_)
+                | ActiveStageOutput::MonitorLayout(_)
+                | ActiveStageOutput::WindowingOrders(_)
+                | ActiveStageOutput::WindowSurfaceUpdates(_)
+                | ActiveStageOutput::SaveSessionInfo { .. }
+                | ActiveStageOutput::SessionId(_)
+                | ActiveStageOutput::AutoReconnectCookie(_)
+                | ActiveStageOutput::AutoReconnectFailed => {}
+                ActiveStageOutput::LogonErrors(info) => debug!(?info, "server logon notification"),
                 ActiveStageOutput::Terminate(reason) => {
                     info!(%reason, "session terminated");
                     return Ok(());
@@ -674,6 +710,15 @@ async fn active(
             }
         }
     }
+}
+
+/// The server asked us to reconnect elsewhere (Server Redirection PDU). Following it would reach a
+/// host that the certificate pin and NLA checks of this session never covered, so we end instead.
+fn redirection_refused() -> SessionError {
+    SessionError::new(
+        ErrorKind::Protocol,
+        "the server tried to redirect the session to another machine; this client does not follow redirections",
+    )
 }
 
 async fn write_outputs_only<W: ironrdp_tokio::FramedWrite>(

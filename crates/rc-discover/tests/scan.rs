@@ -5,8 +5,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use ironrdp_server::{
-    DesktopSize, DisplayUpdate, KeyboardEvent, MouseEvent, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
-    RdpServerInputHandler, TlsIdentityCtx,
+    DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, RdpServer, RdpServerDisplay,
+    RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult, TlsIdentityCtx,
 };
 use rc_discover::{CancelToken, Host, HostKind, HostTarget, Ports, ScanEvent, ScanOptions, ScanSummary, TailscaleLabel};
 use std::sync::{Arc, Mutex};
@@ -114,7 +114,7 @@ struct NoUpdates;
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for NoUpdates {
-    async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         std::future::pending().await
     }
 }
@@ -125,7 +125,7 @@ impl RdpServerDisplay for Handler {
         DesktopSize { width: 640, height: 480 }
     }
 
-    async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
+    async fn updates(&mut self, _ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         Ok(Box::new(NoUpdates))
     }
 }
