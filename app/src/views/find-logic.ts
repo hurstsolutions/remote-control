@@ -1,6 +1,6 @@
 // Logic for "Find computers". Pure: no DOM. The backend (crates/rc-discover) has the final say
 // on subnets; this mirrors its rules for instant feedback.
-import type { Connection, FoundHost, HostKind, Protocol } from "../ipc";
+import type { Connection, FoundHost, HostKind, LocalNetwork, Protocol, Subnet } from "../ipc";
 import { DEFAULT_SSH_PORT, blankConnection } from "../state";
 import { cleanDnsName, cleanText, isTailscaleIpv4, osKind } from "./tailscale-logic";
 
@@ -357,6 +357,51 @@ export function prefillConnection(host: FoundHost, protocol: Protocol, saved: Co
     connection.ssh_port = host.ssh ?? DEFAULT_SSH_PORT;
   }
   return connection;
+}
+
+// ---- this computer's networks ---------------------------------------------------------------
+
+export const LOCAL_EMPTY_MESSAGE = "This computer isn't on a private network RemoteControl can scan (Tailscale has its own source).";
+
+/** What "Scan local network" does with the networks found: nothing, scan the one, or ask. */
+export type LocalPlan = { kind: "empty" } | { kind: "scan"; networks: LocalNetwork[] } | { kind: "choose"; networks: LocalNetwork[] };
+
+export function planLocalScan(networks: LocalNetwork[]): LocalPlan {
+  if (networks.length === 0) return { kind: "empty" };
+  if (networks.length === 1) return { kind: "scan", networks };
+  return { kind: "choose", networks };
+}
+
+/** "10.0.0.0/24 on Ethernet". The interface name is cleaned again here: it came from the OS. */
+export function localNetworkLabel(network: LocalNetwork): string {
+  const name = cleanText(network.interface, 64);
+  return name ? `${network.cidr} on ${name}` : network.cidr;
+}
+
+/** Why a large network is only partly scanned; null when it is scanned whole. */
+export function narrowedNote(network: LocalNetwork): string | null {
+  if (!network.narrowed) return null;
+  return `${network.full_cidr} is larger than a /${WARN_PREFIX}, so only ${network.cidr} (the part this computer is on, at ${network.address}) is scanned. Add a subnet to scan more of it.`;
+}
+
+/** "Scanning 10.0.0.0/24 on Ethernet" / "Scanning 10.0.0.0/24 on Ethernet and 192.168.0.0/24 on Wi-Fi". */
+export function localScanText(networks: LocalNetwork[], running: boolean): string {
+  const labels = networks.map(localNetworkLabel);
+  const list = labels.length <= 1 ? (labels[0] ?? "") : `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1] ?? ""}`;
+  return `${running ? "Scanning" : "Scanned"} ${list}`;
+}
+
+/** The network is already in the saved subnet list. */
+export function isSavedSubnet(network: LocalNetwork, subnets: Subnet[]): boolean {
+  return subnets.some((s) => s.cidr === network.cidr);
+}
+
+/** Addresses a local scan checks (this computer's own address is skipped by the backend). */
+export function localHostCount(networks: LocalNetwork[]): number {
+  return networks.reduce((sum, n) => {
+    const parsed = parseCidr(n.cidr);
+    return sum + (parsed.ok ? Math.max(parsed.value.hostCount - 1, 0) : 0);
+  }, 0);
 }
 
 export function progressText(done: number, total: number, found: number): string {

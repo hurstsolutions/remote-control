@@ -927,6 +927,31 @@ body.fullscreen .session-top:focus-within {
   color: var(--muted);
 }
 
+.local-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 10px 9px;
+  border-top: 1px solid var(--border);
+}
+
+.local-panel[hidden] {
+  display: none;
+}
+
+.local-note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.local-network-line,
+.local-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .scan-bar {
   display: flex;
   align-items: center;

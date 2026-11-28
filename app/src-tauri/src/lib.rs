@@ -932,6 +932,50 @@ fn start_scan(
     Ok(id)
 }
 
+/// The private networks this computer is on (RFC 1918 only; large ones narrowed to a /24), read
+/// from its network interfaces each time. Nothing is scanned or stored.
+#[tauri::command]
+async fn local_networks() -> Result<Vec<discover::LocalNetwork>, UiError> {
+    read_local_networks().await
+}
+
+async fn read_local_networks() -> Result<Vec<discover::LocalNetwork>, UiError> {
+    tauri::async_runtime::spawn_blocking(discover::local_networks)
+        .await
+        .map_err(|e| UiError::other(e.to_string()))?
+        .map_err(UiError::other)
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalScanArgs {
+    /// The `cidr` of networks `local_networks` offered. Only a key: each must match a network
+    /// offered when the scan starts (read again here), and the plan is built from that.
+    cidrs: Vec<String>,
+}
+
+/// Scan the chosen networks of this computer like saved subnets: same limits, events and
+/// one-scan-at-a-time rule; `cancel_scan` stops it. This computer's own addresses are skipped.
+#[tauri::command]
+async fn start_local_scan(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    args: LocalScanArgs,
+    events: Channel<InvokeResponseBody>,
+) -> Result<String, UiError> {
+    if args.cidrs.len() > discover::MAX_LOCAL_NETWORKS {
+        return Err(UiError::other("Too many networks chosen."));
+    }
+    let offered = read_local_networks().await?;
+    let (plan, own) = discover::local_scan_plan(&offered, &args.cidrs).map_err(UiError::other)?;
+    let mut targets = rc_discover::targets(&plan).map_err(UiError::other)?;
+    targets.retain(|ip| !own.contains(ip));
+    let subnets: Vec<String> = plan.iter().map(ToString::to_string).collect();
+    let addresses = targets.len();
+    let id = begin_scan(app, &state, events, |cancel, tx| rc_discover::scan(targets, rc_discover::ScanOptions::default(), cancel, tx))?;
+    info!(scan = %id, ?subnets, addresses, "local network scan requested");
+    Ok(id)
+}
+
 /// Check the online devices of the tailnet (not this computer) like a subnet scan: same ports,
 /// probes and limits, same events, and the same one-scan-at-a-time rule; `cancel_scan` stops it.
 #[tauri::command]
@@ -1092,6 +1136,8 @@ pub fn run() {
             save_subnets,
             start_scan,
             start_tailscale_scan,
+            local_networks,
+            start_local_scan,
             cancel_scan,
             tailscale_status,
             app_info,

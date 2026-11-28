@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import type { FoundHost } from "../ipc";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FoundHost, LocalNetwork, ScanEvent } from "../ipc";
+import { createMockPlatform } from "../mock/platform";
 import { blankConnection } from "../state";
 import {
   addableProtocols,
@@ -13,7 +14,14 @@ import {
   hiddenToggleLabel,
   ipInCidr,
   isComputer,
+  isSavedSubnet,
+  LOCAL_EMPTY_MESSAGE,
+  localHostCount,
+  localNetworkLabel,
+  localScanText,
   nameMatchWarning,
+  narrowedNote,
+  planLocalScan,
   nameSource,
   upsertHost,
   withoutSubnets,
@@ -328,5 +336,81 @@ describe("Tailscale results", () => {
     expect(sortHosts([tsMac, nameless, tsPc], "name", true).map((h) => h.ip)).toEqual(["100.64.0.11", "100.64.0.12", "10.0.0.200"]);
     const c = prefillConnection(tsPc, "rdp");
     expect(c).toMatchObject({ name: "gaming-pc", host: "100.64.0.11", share_clipboard: false });
+  });
+});
+
+describe("scan local network", () => {
+  // The mock reads ?local= from the page address, like ?tailscale=.
+  const setScenario = (local: string | null) => {
+    vi.stubGlobal("window", { location: { search: local === null ? "" : `?local=${local}` }, setTimeout, clearTimeout, setInterval, clearInterval });
+  };
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("scans the only network right away", async () => {
+    setScenario(null);
+    const { api } = createMockPlatform();
+    const plan = planLocalScan(await api.localNetworks());
+    expect(plan.kind).toBe("scan");
+    if (plan.kind !== "scan") return;
+    expect(plan.networks.map(localNetworkLabel)).toEqual(["192.168.0.0/24 on Wi-Fi"]);
+    expect(narrowedNote(plan.networks[0] as LocalNetwork)).toBeNull();
+  });
+
+  it("asks which networks to scan when there are several", async () => {
+    setScenario("several");
+    const { api } = createMockPlatform();
+    const plan = planLocalScan(await api.localNetworks());
+    expect(plan.kind).toBe("choose");
+    if (plan.kind !== "choose") return;
+    expect(plan.networks.map(localNetworkLabel)).toEqual(["10.0.0.0/24 on Ethernet", "192.168.0.0/24 on Wi-Fi"]);
+    expect(localScanText(plan.networks, true)).toBe("Scanning 10.0.0.0/24 on Ethernet and 192.168.0.0/24 on Wi-Fi");
+    // This computer's own address is skipped on each.
+    expect(localHostCount(plan.networks)).toBe(506);
+  });
+
+  it("explains a narrowed network", async () => {
+    setScenario("narrowed");
+    const { api } = createMockPlatform();
+    const [network] = await api.localNetworks();
+    expect(network?.narrowed).toBe(true);
+    const note = narrowedNote(network as LocalNetwork);
+    expect(note).toContain("10.0.0.0/16 is larger than a /22");
+    expect(note).toContain("only 10.0.0.0/24");
+    expect(localScanText([network as LocalNetwork], false)).toBe("Scanned 10.0.0.0/24 on Ethernet");
+  });
+
+  it("has an empty state", async () => {
+    setScenario("none");
+    const { api } = createMockPlatform();
+    expect(planLocalScan(await api.localNetworks())).toEqual({ kind: "empty" });
+    expect(LOCAL_EMPTY_MESSAGE).toBe("This computer isn't on a private network RemoteControl can scan (Tailscale has its own source).");
+  });
+
+  it("starts a scan only for networks offered now", async () => {
+    vi.useFakeTimers();
+    setScenario("narrowed");
+    const { api } = createMockPlatform();
+    const refused = api.startLocalScan(["10.0.0.0/16"], () => {});
+    const check = expect(refused).rejects.toMatchObject({ detail: expect.stringContaining("not one of this computer's networks") });
+    await vi.advanceTimersByTimeAsync(100);
+    await check;
+    const events: ScanEvent[] = [];
+    const started = api.startLocalScan(["10.0.0.0/24"], (e) => events.push(e));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await started).toMatch(/^mock-scan-/);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(events.at(-1)).toMatchObject({ type: "finished", cancelled: false });
+    expect(events.some((e) => e.type === "host" && e.host.ip.startsWith("10.0.0."))).toBe(true);
+  });
+
+  it("cleans the interface name and knows a saved network", () => {
+    const network: LocalNetwork = { interface: "Eth‮ernet\u0007", address: "10.0.0.15", cidr: "10.0.0.0/24", full_cidr: "10.0.0.0/24", narrowed: false };
+    expect(localNetworkLabel(network)).toBe("10.0.0.0/24 on Ethernet");
+    expect(localNetworkLabel({ ...network, interface: "​" })).toBe("10.0.0.0/24");
+    expect(isSavedSubnet(network, [{ id: "a", cidr: "10.0.0.0/24", label: "", allow_public: false }])).toBe(true);
+    expect(isSavedSubnet(network, [{ id: "a", cidr: "10.0.1.0/24", label: "", allow_public: false }])).toBe(false);
   });
 });

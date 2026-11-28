@@ -1,6 +1,8 @@
-//! "Find computers": the saved subnets (subnets.json in the config directory) and on-demand scans
-//! of them. Nothing here runs unless the user presses Scan.
+//! "Find computers": the saved subnets (subnets.json in the config directory), the private
+//! networks this computer is on, and on-demand scans of them. Nothing here runs unless the user
+//! presses Scan.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use rc_discover::{CancelToken, Cidr};
@@ -133,6 +135,158 @@ pub fn scan_plan(saved: &[Subnet], ids: &[String]) -> Result<Vec<Cidr>, String> 
     Ok(plan)
 }
 
+// ── This computer's networks ─────────────────────────────────────────────────────────────────
+
+/// At most this many local networks are offered (and accepted back from the UI).
+pub const MAX_LOCAL_NETWORKS: usize = 16;
+/// Interface names are cut to this many characters.
+pub const MAX_INTERFACE_CHARS: usize = 64;
+/// A network larger than this (more than 1,024 addresses) is narrowed to the /24 around this
+/// computer, so one click never sweeps a /16.
+pub const LOCAL_MAX_PREFIX: u8 = rc_discover::WARN_PREFIX;
+
+/// A private network this computer is on, offered for "Scan local network".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalNetwork {
+    /// The interface's name as the OS shows it ("Ethernet", "en0"), cleaned for display.
+    pub interface: String,
+    /// This computer's address on it.
+    pub address: String,
+    /// What a scan covers, e.g. "10.0.0.0/24". The UI sends this back to start a scan.
+    pub cidr: String,
+    /// The interface's whole network, e.g. "10.0.0.0/16"; the same as `cidr` unless narrowed.
+    pub full_cidr: String,
+    /// The network was larger than a /22, so `cidr` is only the /24 containing `address`.
+    pub narrowed: bool,
+}
+
+/// One IPv4 address of a network interface, as the OS reports it.
+#[derive(Debug, Clone)]
+pub struct InterfaceAddr {
+    pub name: String,
+    pub addr: Ipv4Addr,
+    pub netmask: Ipv4Addr,
+    pub up: bool,
+}
+
+/// RFC 1918 only: 10/8, 172.16/12, 192.168/16. Loopback, link-local, Tailscale / CGNAT
+/// (100.64/10, which has its own source) and public addresses are never offered.
+fn is_lan_address(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+fn clean_interface_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !rc_discover::is_unsafe_char(*c)).take(MAX_INTERFACE_CHARS).collect();
+    let name = name.trim();
+    if name.is_empty() {
+        "Unnamed interface".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The networks to offer, from a list of interface addresses: up interfaces with an RFC 1918
+/// address and a contiguous netmask, narrowed to a /24 when larger than a /22, without
+/// duplicates (the first interface keeps a network) and without /32s (nothing else is on them).
+/// Pure, so it is tested with made-up interfaces.
+pub fn local_networks_from(interfaces: impl IntoIterator<Item = InterfaceAddr>) -> Vec<LocalNetwork> {
+    let mut out: Vec<LocalNetwork> = Vec::new();
+    for iface in interfaces {
+        if out.len() >= MAX_LOCAL_NETWORKS {
+            break;
+        }
+        if !iface.up || !is_lan_address(iface.addr) {
+            continue;
+        }
+        let mask = u32::from(iface.netmask);
+        let prefix = mask.leading_ones();
+        // A netmask with holes is not a network we can describe as a CIDR.
+        if mask.count_ones() != prefix || prefix >= 32 {
+            continue;
+        }
+        let prefix = prefix as u8;
+        let full = Ipv4Addr::from(u32::from(iface.addr) & mask);
+        let full_cidr = format!("{full}/{prefix}");
+        let narrowed = prefix < LOCAL_MAX_PREFIX;
+        let scan_prefix = if narrowed { 24 } else { prefix };
+        // Built by the same parser as saved subnets, so every limit there applies here too.
+        let Ok(cidr) = Cidr::parse(&format!("{}/{scan_prefix}", iface.addr)) else { continue };
+        let cidr = cidr.to_string();
+        if out.iter().any(|n| n.cidr == cidr) {
+            continue;
+        }
+        out.push(LocalNetwork {
+            interface: clean_interface_name(&iface.name),
+            address: iface.addr.to_string(),
+            cidr,
+            full_cidr,
+            narrowed,
+        });
+    }
+    out
+}
+
+/// This computer's IPv4 interface addresses, read from the OS (getifaddrs on macOS and Linux,
+/// GetAdaptersAddresses on Windows).
+fn interface_addrs() -> Result<Vec<InterfaceAddr>, String> {
+    let list = if_addrs::get_if_addrs().map_err(|e| format!("Couldn't read this computer's network interfaces: {e}"))?;
+    Ok(list
+        .into_iter()
+        .filter_map(|iface| {
+            let up = iface.is_oper_up();
+            match iface.addr {
+                if_addrs::IfAddr::V4(v4) => Some(InterfaceAddr { name: iface.name, addr: v4.ip, netmask: v4.netmask, up }),
+                // IPv6 networks are far too large to sweep.
+                if_addrs::IfAddr::V6(_) => None,
+            }
+        })
+        .collect())
+}
+
+/// The private networks this computer is on right now.
+pub fn local_networks() -> Result<Vec<LocalNetwork>, String> {
+    Ok(local_networks_from(interface_addrs()?))
+}
+
+/// The networks to scan for the CIDRs the UI chose. Each must be exactly the `cidr` of one of the
+/// networks offered now (`offered`, read again for this call); the UI's text is only a key, and
+/// the plan is built from the offered network. Also returns this computer's addresses on them,
+/// which are left out of the scan.
+pub fn local_scan_plan(offered: &[LocalNetwork], chosen: &[String]) -> Result<(Vec<Cidr>, Vec<Ipv4Addr>), String> {
+    if chosen.is_empty() {
+        return Err("Choose at least one network to scan.".into());
+    }
+    if chosen.len() > MAX_LOCAL_NETWORKS {
+        return Err("Too many networks chosen.".into());
+    }
+    let mut plan = Vec::new();
+    let mut own = Vec::new();
+    for text in chosen {
+        let Some(network) = offered.iter().find(|n| &n.cidr == text) else {
+            let shown: String = text.chars().filter(|c| !rc_discover::is_unsafe_char(*c)).take(40).collect();
+            return Err(format!(
+                "{} is not one of this computer's networks any more. Press Scan local network again.",
+                shown.trim()
+            ));
+        };
+        let cidr = Cidr::parse(&network.cidr).map_err(|e| format!("{}: {e}", network.cidr))?;
+        // Belt and braces: what was offered passed these checks already.
+        if !is_lan_address(cidr.network()) || cidr.prefix() < LOCAL_MAX_PREFIX {
+            return Err(format!("{cidr} is not a private network RemoteControl can scan."));
+        }
+        if !plan.contains(&cidr) {
+            plan.push(cidr);
+        }
+        if let Ok(address) = network.address.parse::<Ipv4Addr>() {
+            if !own.contains(&address) {
+                own.push(address);
+            }
+        }
+    }
+    Ok((plan, own))
+}
+
 /// The scan that is running, if any. One at a time.
 pub struct RunningScan {
     pub id: String,
@@ -183,6 +337,117 @@ mod tests {
         assert_eq!(scan_plan(&saved, &["c".into(), "a".into(), "a".into()]).unwrap().len(), 2);
         assert!(scan_plan(&saved, &["zzz".into()]).is_err());
         assert!(scan_plan(&saved, &[]).is_err());
+    }
+
+    fn iface(name: &str, addr: &str, netmask: &str, up: bool) -> InterfaceAddr {
+        InterfaceAddr { name: name.into(), addr: addr.parse().unwrap(), netmask: netmask.parse().unwrap(), up }
+    }
+
+    #[test]
+    fn offers_only_private_lan_networks_of_up_interfaces() {
+        let networks = local_networks_from(vec![
+            iface("lo", "127.0.0.1", "255.0.0.0", true),
+            iface("Ethernet", "10.0.0.15", "255.255.255.0", true),
+            iface("Link-local", "169.254.10.2", "255.255.0.0", true),
+            iface("Tailscale", "100.64.0.7", "255.192.0.0", true),
+            iface("Public", "198.51.100.4", "255.255.255.0", true),
+            iface("Wi-Fi (down)", "192.168.0.20", "255.255.255.0", false),
+            iface("Docker", "172.17.0.1", "255.255.0.0", true),
+            iface("Not 172.16/12", "172.32.0.1", "255.255.255.0", true),
+            iface("Odd mask", "192.168.0.30", "255.0.255.0", true),
+            iface("VPN host route", "10.0.5.1", "255.255.255.255", true),
+            iface("Point-to-point", "10.0.6.0", "255.255.255.254", true),
+        ]);
+        let cidrs: Vec<&str> = networks.iter().map(|n| n.cidr.as_str()).collect();
+        assert_eq!(cidrs, ["10.0.0.0/24", "172.17.0.0/24", "10.0.6.0/31"]);
+        assert_eq!(
+            networks[0],
+            LocalNetwork {
+                interface: "Ethernet".into(),
+                address: "10.0.0.15".into(),
+                cidr: "10.0.0.0/24".into(),
+                full_cidr: "10.0.0.0/24".into(),
+                narrowed: false,
+            }
+        );
+    }
+
+    #[test]
+    fn large_networks_are_narrowed_to_the_24_around_this_computer() {
+        let networks = local_networks_from(vec![
+            iface("Ethernet", "10.0.7.15", "255.255.0.0", true),
+            iface("Office", "192.168.4.9", "255.255.252.0", true),
+            iface("Huge", "10.200.3.4", "255.0.0.0", true),
+            iface("Wider than its block", "192.168.9.9", "254.0.0.0", true),
+        ]);
+        assert_eq!(networks[0].cidr, "10.0.7.0/24");
+        assert_eq!(networks[0].full_cidr, "10.0.0.0/16");
+        assert!(networks[0].narrowed);
+        // A /22 is the largest network scanned whole.
+        assert_eq!(networks[1].cidr, "192.168.4.0/22");
+        assert!(!networks[1].narrowed);
+        assert_eq!(networks[2].cidr, "10.200.3.0/24");
+        assert_eq!(networks[2].full_cidr, "10.0.0.0/8");
+        assert_eq!(networks[3].cidr, "192.168.9.0/24");
+        assert_eq!(networks[3].full_cidr, "192.0.0.0/7");
+        assert!(networks.iter().all(|n| Cidr::parse(&n.cidr).unwrap().prefix() >= LOCAL_MAX_PREFIX));
+    }
+
+    #[test]
+    fn local_networks_are_deduplicated_cleaned_and_capped() {
+        let networks = local_networks_from(vec![
+            iface("Ethernet\u{202E}\u{7}", "10.0.0.15", "255.255.255.0", true),
+            iface("Wi-Fi", "10.0.0.16", "255.255.255.0", true),
+            iface("Bridge", "10.0.0.17", "255.255.0.0", true),
+            iface("\u{200B} ", "192.168.0.2", "255.255.255.0", true),
+            iface(&"x".repeat(500), "192.168.1.2", "255.255.255.0", true),
+        ]);
+        let cidrs: Vec<&str> = networks.iter().map(|n| n.cidr.as_str()).collect();
+        assert_eq!(cidrs, ["10.0.0.0/24", "192.168.0.0/24", "192.168.1.0/24"]);
+        assert_eq!(networks[0].interface, "Ethernet");
+        assert_eq!(networks[0].address, "10.0.0.15", "the first interface keeps the network");
+        assert_eq!(networks[1].interface, "Unnamed interface");
+        assert_eq!(networks[2].interface.chars().count(), MAX_INTERFACE_CHARS);
+        let many = local_networks_from((0..100).map(|i| iface("eth", &format!("10.0.{i}.1"), "255.255.255.0", true)));
+        assert_eq!(many.len(), MAX_LOCAL_NETWORKS);
+    }
+
+    #[test]
+    fn a_local_scan_takes_only_networks_offered_now() {
+        let offered = local_networks_from(vec![
+            iface("Ethernet", "10.0.0.15", "255.255.0.0", true),
+            iface("Wi-Fi", "192.168.0.20", "255.255.255.0", true),
+        ]);
+        let chosen = ["10.0.0.0/24".to_owned(), "192.168.0.0/24".to_owned(), "10.0.0.0/24".to_owned()];
+        let (plan, own) = local_scan_plan(&offered, &chosen).unwrap();
+        assert_eq!(plan.iter().map(ToString::to_string).collect::<Vec<_>>(), ["10.0.0.0/24", "192.168.0.0/24"]);
+        assert_eq!(own, [Ipv4Addr::new(10, 0, 0, 15), Ipv4Addr::new(192, 168, 0, 20)]);
+        // The whole network behind a narrowed one, another spelling, other ranges: all refused.
+        for bad in [
+            "10.0.0.0/16",
+            "10.0.0.5/24",
+            " 10.0.0.0/24",
+            "10.0.1.0/24",
+            "192.168.0.0/16",
+            "8.8.8.0/24",
+            "0.0.0.0/0",
+            "fd00::/64",
+            "",
+            "<b>x</b>\u{202E}",
+        ] {
+            let error = local_scan_plan(&offered, &[bad.into()]).unwrap_err();
+            assert!(error.contains("not one of this computer's networks"), "{bad}: {error}");
+            assert!(!error.contains('\u{202E}'));
+        }
+        assert!(local_scan_plan(&offered, &[]).is_err());
+        assert!(local_scan_plan(&[], &["10.0.0.0/24".into()]).is_err());
+        let too_many = vec!["10.0.0.0/24".to_owned(); MAX_LOCAL_NETWORKS + 1];
+        assert!(local_scan_plan(&offered, &too_many).unwrap_err().contains("Too many"));
+        // Even a tampered offer can't widen a scan past the local limits.
+        let tampered = vec![LocalNetwork { cidr: "10.0.0.0/16".into(), ..offered[0].clone() }];
+        assert!(local_scan_plan(&tampered, &["10.0.0.0/16".into()]).is_err());
+        let public = vec![LocalNetwork { cidr: "198.51.100.0/24".into(), ..offered[0].clone() }];
+        assert!(local_scan_plan(&public, &["198.51.100.0/24".into()]).is_err());
     }
 
     #[test]

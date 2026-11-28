@@ -180,6 +180,23 @@ export interface Subnet {
   allow_public: boolean;
 }
 
+/**
+ * A private network this computer is on, from its network interfaces (RFC 1918 only; never
+ * loopback, link-local, Tailscale or public ranges). Read fresh on every call; not saved.
+ */
+export interface LocalNetwork {
+  /** The interface's name as the OS shows it ("Ethernet", "en0"), cleaned. */
+  interface: string;
+  /** This computer's address on it. */
+  address: string;
+  /** What a scan covers, e.g. "10.0.0.0/24". Pass it to startLocalScan. */
+  cidr: string;
+  /** The interface's whole network, e.g. "10.0.0.0/16"; the same as `cidr` unless narrowed. */
+  full_cidr: string;
+  /** The network is larger than a /22, so only the /24 around this computer is offered. */
+  narrowed: boolean;
+}
+
 export type HostKind = "windows" | "mac" | "unknown";
 
 /**
@@ -295,6 +312,17 @@ export const api = {
     return invoke<string>("start_scan", { args: { subnet_ids: subnetIds }, events });
   },
   cancelScan: (scanId: string) => invoke<void>("cancel_scan", { scanId }),
+  /** The private networks this computer is on now. Nothing is scanned. */
+  localNetworks: () => invoke<LocalNetwork[]>("local_networks"),
+  /**
+   * Scan networks of this computer, by the `cidr` localNetworks gave. The backend reads the
+   * networks again and refuses any CIDR not offered now. Same events and one-scan rule as startScan.
+   */
+  startLocalScan: (cidrs: string[], onEvent: (event: ScanEvent) => void) => {
+    const events = new Channel<ScanEvent>();
+    events.onmessage = onEvent;
+    return invoke<string>("start_local_scan", { args: { cidrs }, events });
+  },
   /** The tailnet as the local Tailscale client sees it. Resolves (available false) when it can't be read. */
   tailscaleStatus: () => invoke<TailscaleStatus>("tailscale_status"),
   /**

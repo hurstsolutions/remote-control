@@ -9,6 +9,7 @@ import type {
   SessionError,
   SessionEvent,
   FoundHost,
+  LocalNetwork,
   ScanEvent,
   SessionInput,
   Subnet,
@@ -658,6 +659,11 @@ function mockStartScan(ids: string[], onEvent: (event: ScanEvent) => void): stri
       throw { kind: "other", detail: `${s.cidr} is a public address range. Edit it and confirm it is your own network before scanning it.` } satisfies SessionError;
     }
   }
+  return runMockScan(plan, onEvent);
+}
+
+/** The fake scan of subnets that passed their checks, shared by saved-subnet and local scans. */
+function runMockScan(plan: ReadonlyArray<{ cidr: string }>, onEvent: (event: ScanEvent) => void): string {
   const total = plan.reduce((sum, s) => {
     const parsed = parseCidr(s.cidr);
     return sum + (parsed.ok ? parsed.value.hostCount : 0);
@@ -706,6 +712,48 @@ function mockStartScan(ids: string[], onEvent: (event: ScanEvent) => void): stri
   activeScan = { id, cancel: () => finish(true) };
   note(`scan ${id}: ${plan.map((s) => s.cidr).join(", ")}`);
   return id;
+}
+
+// ---- this computer's networks -------------------------------------------------------------
+// Open the page with ?local=none (or several, narrowed, error) to see the other cases of "Scan
+// local network"; without it the mock computer is on one network. Read on every call.
+
+export function mockLocalNetworks(scenario: string | null): LocalNetwork[] {
+  const ethernet: LocalNetwork = { interface: "Ethernet", address: "10.0.0.15", cidr: "10.0.0.0/24", full_cidr: "10.0.0.0/24", narrowed: false };
+  const wifi: LocalNetwork = { interface: "Wi-Fi", address: "192.168.0.20", cidr: "192.168.0.0/24", full_cidr: "192.168.0.0/24", narrowed: false };
+  switch (scenario) {
+    case "none":
+      return [];
+    case "several":
+      return [ethernet, wifi];
+    case "narrowed":
+      return [{ ...ethernet, full_cidr: "10.0.0.0/16", narrowed: true }];
+    default:
+      return [wifi];
+  }
+}
+
+function localScenario(): string | null {
+  return new URLSearchParams(window.location.search).get("local");
+}
+
+function mockReadLocalNetworks(): LocalNetwork[] {
+  if (localScenario() === "error") throw { kind: "other", detail: "Couldn't read this computer's network interfaces: mock error" } satisfies SessionError;
+  return mockLocalNetworks(localScenario());
+}
+
+/** Like start_local_scan: every CIDR must be one offered right now. */
+function mockStartLocalScan(cidrs: string[], onEvent: (event: ScanEvent) => void): string {
+  if (activeScan) throw { kind: "other", detail: "A scan is already running. Cancel it or wait for it to finish." } satisfies SessionError;
+  if (cidrs.length === 0) throw { kind: "other", detail: "Choose at least one network to scan." } satisfies SessionError;
+  const offered = mockReadLocalNetworks();
+  const plan: LocalNetwork[] = [];
+  for (const cidr of cidrs) {
+    const network = offered.find((n) => n.cidr === cidr);
+    if (!network) throw { kind: "other", detail: `${cidr.slice(0, 40)} is not one of this computer's networks any more. Press Scan local network again.` } satisfies SessionError;
+    if (!plan.includes(network)) plan.push(network);
+  }
+  return runMockScan(plan, onEvent);
 }
 
 // ---- Tailscale ----------------------------------------------------------------------------
@@ -948,6 +996,14 @@ const mockApi: Api = {
   cancelScan: (scanId: string) => {
     if (activeScan?.id === scanId) activeScan.cancel();
     return delay(undefined);
+  },
+  localNetworks: async () => {
+    await delay(null);
+    return mockReadLocalNetworks();
+  },
+  startLocalScan: async (cidrs: string[], onEvent: (event: ScanEvent) => void) => {
+    await delay(null);
+    return mockStartLocalScan(cidrs, onEvent);
   },
   tailscaleStatus: () => delay(mockTailscaleStatus()),
   startTailscaleScan: async (onEvent: (event: ScanEvent) => void) => {

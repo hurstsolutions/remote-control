@@ -3,7 +3,7 @@
 import { confirmDialog, openDialog } from "../dialog";
 import { button, h } from "../dom";
 import { messageOf } from "../errors";
-import type { FoundHost, Protocol, ScanEvent, Subnet, TailscaleStatus } from "../ipc";
+import type { FoundHost, LocalNetwork, Protocol, ScanEvent, Subnet, TailscaleStatus } from "../ipc";
 import type { Platform } from "../platform";
 import { pollWhileVisible } from "../poll";
 import { protocolLabel, type ConnectionStore } from "../state";
@@ -16,10 +16,17 @@ import {
   filterHosts,
   hiddenToggleLabel,
   isComputer,
+  isSavedSubnet,
+  LOCAL_EMPTY_MESSAGE,
+  localHostCount,
+  localNetworkLabel,
+  localScanText,
   nameMatchWarning,
+  narrowedNote,
   nameSource,
   nameOnlyMatches,
   parseCidr,
+  planLocalScan,
   prefillConnection,
   progressText,
   savedMatches,
@@ -61,6 +68,17 @@ export class FindView {
   private scanningTailscale = false;
   /** Addresses the last Tailscale scan reported, replaced by the next one. */
   private tailscaleIps = new Set<string>();
+  /** The running scan is the local network one. */
+  private scanningLocal = false;
+  /** This computer's networks are being read. */
+  private localLoading = false;
+  /** The empty state, or why the networks couldn't be read. */
+  private localMessage: string | null = null;
+  /** Several networks were found: the user ticks the ones to scan. */
+  private localChoice: LocalNetwork[] = [];
+  private readonly localChosen = new Set<string>();
+  /** The networks of the running or last local scan. */
+  private localScanned: LocalNetwork[] = [];
   /** Null until read, or when it couldn't be read at all. */
   private tailscale: TailscaleStatus | null = null;
   private tailscaleError: string | null = null;
@@ -75,6 +93,10 @@ export class FindView {
 
   private readonly problem: HTMLElement;
   private readonly subnetList: HTMLElement;
+  private readonly localDetail: HTMLElement;
+  private readonly localScanButton: HTMLButtonElement;
+  private readonly localPanel: HTMLElement;
+  private localChoiceScan: HTMLButtonElement | null = null;
   private readonly tailscaleDetail: HTMLElement;
   private readonly tailscaleScanButton: HTMLButtonElement;
   private readonly scanButton: HTMLButtonElement;
@@ -93,6 +115,12 @@ export class FindView {
     this.problem = h("p", { class: "notice notice-error", attrs: { role: "alert" } });
     this.problem.hidden = true;
     this.subnetList = h("div", { class: "connection-list subnet-list", attrs: { role: "list", "aria-label": "Subnets" } });
+    this.localDetail = h("div", { class: "row-detail" });
+    this.localScanButton = button("Scan local network", () => void this.detectLocal(), {
+      title: "Find this computer's private networks and scan them; other results stay",
+    });
+    this.localPanel = h("div", { class: "local-panel", attrs: { role: "listitem" } });
+    this.localPanel.hidden = true;
     this.tailscaleDetail = h("div", { class: "row-detail", text: "Reading Tailscale..." });
     this.tailscaleScanButton = button("Scan", () => void this.scanTailscale(), { title: "Scan the Windows PCs and Macs in your tailnet; subnet results stay" });
     this.tailscaleScanButton.disabled = true;
@@ -146,6 +174,17 @@ export class FindView {
         }),
         this.problem,
         this.subnetList,
+        h(
+          "div",
+          { class: "connection-list", attrs: { role: "list", "aria-label": "Local network" } },
+          h(
+            "div",
+            { class: "connection-row subnet-row local-source", attrs: { role: "listitem" } },
+            h("div", { class: "row-main" }, h("div", { class: "row-name", text: "Local network" }), this.localDetail),
+            h("div", { class: "row-actions" }, this.localScanButton),
+          ),
+          this.localPanel,
+        ),
         h(
           "div",
           { class: "connection-list", attrs: { role: "list", "aria-label": "Tailscale" } },
@@ -259,6 +298,8 @@ export class FindView {
       );
     }
     for (const subnet of this.subnets) this.subnetList.append(this.subnetRow(subnet));
+    // "Save as subnet" depends on the saved list.
+    this.renderLocalPanel();
     this.renderScanState();
   }
 
@@ -400,6 +441,141 @@ export class FindView {
     }
   }
 
+  // ---- this computer's networks -------------------------------------------------------------
+
+  /** Read this computer's networks: scan the only one right away, or let the user choose. */
+  private async detectLocal(): Promise<void> {
+    if (this.scanning || this.localLoading) return;
+    this.localLoading = true;
+    this.localMessage = null;
+    this.localChoice = [];
+    this.renderLocalPanel();
+    this.renderScanState();
+    let networks: LocalNetwork[];
+    try {
+      networks = await this.host.platform.api.localNetworks();
+    } catch (error) {
+      this.localMessage = `Couldn't read this computer's networks: ${messageOf(error)}`;
+      return;
+    } finally {
+      this.localLoading = false;
+      this.renderLocalPanel();
+      this.renderScanState();
+    }
+    const plan = planLocalScan(networks);
+    if (plan.kind === "empty") {
+      this.localMessage = LOCAL_EMPTY_MESSAGE;
+    } else if (plan.kind === "choose") {
+      this.localChoice = plan.networks;
+      this.localChosen.clear();
+      for (const n of plan.networks) this.localChosen.add(n.cidr);
+    }
+    this.renderLocalPanel();
+    this.renderScanState();
+    if (plan.kind === "scan") await this.scanLocal(plan.networks);
+  }
+
+  /** Scan these networks of this computer. Results inside them are replaced; others stay. */
+  private async scanLocal(networks: LocalNetwork[]): Promise<void> {
+    if (networks.length === 0 || this.scanning) return;
+    const total = localHostCount(networks);
+    if (!(await this.confirmLarge(total))) return;
+    this.localChoice = [];
+    this.localScanned = networks;
+    this.hosts = withoutSubnets(this.hosts, networks.map((n) => n.cidr));
+    this.renderLocalPanel();
+    await this.begin("local", progressText(0, total, 0), (onEvent) =>
+      this.host.platform.api.startLocalScan(
+        networks.map((n) => n.cidr),
+        onEvent,
+      ),
+    );
+  }
+
+  /** Add a detected network to the saved subnets (the backend validates it like any other). */
+  private async saveLocal(network: LocalNetwork): Promise<void> {
+    if (isSavedSubnet(network, this.subnets)) return;
+    const entry: Subnet = { id: "", cidr: network.cidr, label: cleanText(network.interface, 64), allow_public: false };
+    try {
+      const saved = await this.host.platform.api.saveSubnets([...this.subnets, entry]);
+      this.showProblem(null);
+      this.setSubnets(saved, true);
+    } catch (error) {
+      this.showProblem(`Couldn't save ${network.cidr} as a subnet: ${messageOf(error)}`);
+    }
+  }
+
+  /** Rebuild the panel under the Local network row: a message, the choice, or what was scanned. */
+  private renderLocalPanel(): void {
+    this.localPanel.replaceChildren();
+    this.localChoiceScan = null;
+    const note = (network: LocalNetwork) => {
+      const text = narrowedNote(network);
+      return text ? h("p", { class: "local-note", text }) : null;
+    };
+    if (this.localMessage) {
+      this.localPanel.append(h("p", { class: "local-note", text: this.localMessage }));
+    } else if (this.localChoice.length > 0) {
+      this.localPanel.append(h("p", { class: "local-note", text: "This computer is on several private networks. Choose the ones to scan." }));
+      for (const network of this.localChoice) {
+        const check = h("input", { attrs: { type: "checkbox" } });
+        check.checked = this.localChosen.has(network.cidr);
+        check.addEventListener("change", () => {
+          if (check.checked) this.localChosen.add(network.cidr);
+          else this.localChosen.delete(network.cidr);
+          this.renderScanState();
+        });
+        this.localPanel.append(
+          h("div", { class: "local-network" }, h("label", { class: "check" }, check, h("span", { class: "selectable", text: localNetworkLabel(network) })), note(network)),
+        );
+      }
+      this.localChoiceScan = button("Scan", () => void this.scanLocal(this.localChoice.filter((n) => this.localChosen.has(n.cidr))), { kind: "primary" });
+      const dismiss = button(
+        "Cancel",
+        () => {
+          this.localChoice = [];
+          this.renderLocalPanel();
+          this.renderScanState();
+        },
+        { kind: "quiet" },
+      );
+      this.localPanel.append(h("div", { class: "local-actions" }, this.localChoiceScan, dismiss));
+    } else {
+      for (const network of this.localScanned) {
+        const saved = isSavedSubnet(network, this.subnets);
+        this.localPanel.append(
+          h(
+            "div",
+            { class: "local-network" },
+            h(
+              "div",
+              { class: "local-network-line" },
+              h("span", { class: "selectable", text: localNetworkLabel(network) }),
+              saved
+                ? h("span", { class: "muted", text: "Saved as a subnet" })
+                : button("Save as subnet", () => void this.saveLocal(network), { title: `Add ${network.cidr} to the saved subnets` }),
+            ),
+            note(network),
+          ),
+        );
+      }
+    }
+    this.localPanel.hidden = this.localPanel.childElementCount === 0;
+  }
+
+  private renderLocalState(): void {
+    this.localScanButton.disabled = this.scanning || this.localLoading;
+    let detail: string;
+    if (this.localLoading) detail = "Looking for this computer's networks...";
+    else if (this.localScanned.length > 0 && !this.localMessage && this.localChoice.length === 0) {
+      detail = localScanText(this.localScanned, this.scanning && this.scanningLocal);
+    } else detail = "The private networks this computer is on, without adding a subnet";
+    this.localDetail.textContent = detail;
+    this.localDetail.title = detail;
+    for (const input of this.localPanel.querySelectorAll<HTMLInputElement>("input[type=checkbox]")) input.disabled = this.scanning;
+    if (this.localChoiceScan) this.localChoiceScan.disabled = this.scanning || this.localChosen.size === 0;
+  }
+
   // ---- scanning ---------------------------------------------------------------------------
 
   private chosen(): Subnet[] {
@@ -416,6 +592,7 @@ export class FindView {
         : `Scan selected (${chosen})`;
     this.cancelButton.hidden = !this.scanning;
     this.renderTailscaleRow();
+    this.renderLocalState();
     for (const input of this.subnetList.querySelectorAll<HTMLInputElement>("input[type=checkbox]")) input.disabled = this.scanning;
     for (const b of this.subnetList.querySelectorAll<HTMLButtonElement>(".row-actions button")) b.disabled = this.scanning;
     if (!this.scanning && this.subnets.length > 0 && this.chosen().length === 0 && !this.status.textContent) {
@@ -432,21 +609,24 @@ export class FindView {
       const parsed = parseCidr(s.cidr);
       return sum + (parsed.ok ? parsed.value.hostCount : 0);
     }, 0);
-    if (total > CONFIRM_ABOVE) {
-      const ok = await confirmDialog({
-        title: `Scan ${total.toLocaleString("en-US")} addresses?`,
-        message: `This takes ${estimateDuration(total)}. Scanning this many addresses is more likely to be noticed by network security tools.`,
-        confirmLabel: "Scan",
-      });
-      if (!ok) return;
-    }
+    if (!(await this.confirmLarge(total))) return;
     this.hosts = withoutSubnets(this.hosts, chosen.map((s) => s.cidr));
-    await this.begin(false, progressText(0, total, 0), (onEvent) =>
+    await this.begin("subnets", progressText(0, total, 0), (onEvent) =>
       this.host.platform.api.startScan(
         chosen.map((s) => s.id),
         onEvent,
       ),
     );
+  }
+
+  /** Ask before scanning more than CONFIRM_ABOVE addresses. */
+  private async confirmLarge(total: number): Promise<boolean> {
+    if (total <= CONFIRM_ABOVE) return true;
+    return confirmDialog({
+      title: `Scan ${total.toLocaleString("en-US")} addresses?`,
+      message: `This takes ${estimateDuration(total)}. Scanning this many addresses is more likely to be noticed by network security tools.`,
+      confirmLabel: "Scan",
+    });
   }
 
   /**
@@ -457,14 +637,19 @@ export class FindView {
     if (this.scanning || !this.tailscale?.available) return;
     this.hosts = withoutTailscale(this.hosts, this.tailscaleIps);
     this.tailscaleIps = new Set();
-    await this.begin(true, "Checking the devices in your tailnet...", (onEvent) => this.host.platform.api.startTailscaleScan(onEvent));
+    await this.begin("tailscale", "Checking the devices in your tailnet...", (onEvent) => this.host.platform.api.startTailscaleScan(onEvent));
   }
 
-  private async begin(tailscale: boolean, initialStatus: string, start: (onEvent: (event: ScanEvent) => void) => Promise<string>): Promise<void> {
+  private async begin(
+    source: "subnets" | "tailscale" | "local",
+    initialStatus: string,
+    start: (onEvent: (event: ScanEvent) => void) => Promise<string>,
+  ): Promise<void> {
     const generation = ++this.generation;
     this.showProblem(null);
     this.scanning = true;
-    this.scanningTailscale = tailscale;
+    this.scanningTailscale = source === "tailscale";
+    this.scanningLocal = source === "local";
     this.scanId = null;
     this.progress.hidden = false;
     this.progress.value = 0;
@@ -481,6 +666,11 @@ export class FindView {
       this.scanning = false;
       this.progress.hidden = true;
       this.status.textContent = "";
+      if (source === "local") {
+        // Nothing was scanned: don't claim it was.
+        this.localScanned = [];
+        this.renderLocalPanel();
+      }
       this.showProblem(`Couldn't start the scan: ${messageOf(error)}`);
       this.renderScanState();
     }
@@ -563,7 +753,7 @@ export class FindView {
     const shown = sortHosts(filterHosts(pool, this.filter.value), this.sortKey, this.ascending);
     this.resultsBody.replaceChildren(...shown.map((host) => this.cachedRow(host)));
     if (this.hosts.length === 0) {
-      this.resultsNote.textContent = this.scanning ? "Computers appear here as they are found." : "No results yet. Choose subnets and press Scan.";
+      this.resultsNote.textContent = this.scanning ? "Computers appear here as they are found." : "No results yet. Scan the local network, or choose subnets and press Scan.";
     } else if (pool.length === 0) {
       this.resultsNote.textContent = this.scanning
         ? "No Windows PCs or Macs yet. Other devices are hidden."

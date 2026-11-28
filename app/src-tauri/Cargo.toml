@@ -28,3 +28,6 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 tauri-plugin-opener = "2"
+# Interface addresses and netmasks for "Scan local network". Its only dependencies (libc,
+# windows-sys 0.61) are already in Cargo.lock.
+if-addrs = "0.15"
