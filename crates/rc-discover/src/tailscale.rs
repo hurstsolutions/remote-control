@@ -352,11 +352,16 @@ async fn read_status(candidates: &[PathBuf], limits: RunLimits) -> TailscaleStat
         return TailscaleStatus::unavailable(Reason::NotInstalled, None);
     };
     match run_status_json(&binary, limits).await {
-        Ok(stdout) => parse_status(&stdout)
-            .unwrap_or_else(|| TailscaleStatus::unavailable(Reason::Error, Some("Tailscale gave an answer RemoteControl cannot read."))),
+        Ok(stdout) => parse_status(&stdout).unwrap_or_else(|| {
+            log_unreadable(&binary, &stdout, "");
+            TailscaleStatus::unavailable(Reason::Error, Some("Tailscale gave an answer RemoteControl cannot read."))
+        }),
         // With --json the client prints the status and exits 0 whatever the state, but take
         // a readable status from a failed run too.
-        Err(RunError::Failed { stdout, stderr }) => parse_status(&stdout).unwrap_or_else(|| failure_status(&stderr)),
+        Err(RunError::Failed { stdout, stderr }) => parse_status(&stdout).unwrap_or_else(|| {
+            log_unreadable(&binary, &stdout, &stderr);
+            failure_status(&stderr)
+        }),
         Err(RunError::Spawn(error)) if error.kind() == io::ErrorKind::NotFound => {
             TailscaleStatus::unavailable(Reason::NotInstalled, None)
         }
@@ -371,6 +376,28 @@ async fn read_status(candidates: &[PathBuf], limits: RunLimits) -> TailscaleStat
             TailscaleStatus::unavailable(Reason::Error, Some("Tailscale's answer was too large."))
         }
     }
+}
+
+/// Describe an answer that is not a readable status, without logging tailnet contents: the
+/// size, where JSON parsing stopped, and (only for output that is not JSON at all) the start of
+/// its first line, which is where a client puts a warning or an error.
+fn log_unreadable(binary: &Path, stdout: &[u8], stderr: &str) {
+    let text = String::from_utf8_lossy(stdout);
+    let trimmed = text.trim_start();
+    let json_error = serde_json::from_slice::<serde_json::Value>(stdout).err().map(|e| e.to_string());
+    let first_line = |t: &str| -> String {
+        let line = t.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        line.chars().filter(|c| !is_unsafe_char(*c)).take(120).collect()
+    };
+    let stdout_start = if trimmed.starts_with('{') { "(JSON)".to_owned() } else { first_line(trimmed) };
+    tracing::info!(
+        binary = %binary.display(),
+        stdout_bytes = stdout.len(),
+        json_error = ?json_error,
+        stdout_start = %stdout_start,
+        stderr_start = %first_line(stderr),
+        "tailscale: unreadable status"
+    );
 }
 
 /// A failed run that printed no status: the service is not running, or something else.
@@ -458,7 +485,13 @@ struct RawPeer {
 
 /// Turn `tailscale status --json` output into the UI's status. None when it is not a JSON object.
 pub fn parse_status(json: &[u8]) -> Option<TailscaleStatus> {
-    let value: serde_json::Value = serde_json::from_slice(json).ok()?;
+    // Some clients print a warning line before or after the JSON (e.g. a version mismatch
+    // between the app and its service); fall back to the outermost braces.
+    let value: serde_json::Value = serde_json::from_slice(json).ok().or_else(|| {
+        let start = json.iter().position(|&b| b == b'{')?;
+        let end = json.iter().rposition(|&b| b == b'}')?;
+        (start < end).then(|| serde_json::from_slice(&json[start..=end]).ok()).flatten()
+    })?;
     if !value.is_object() {
         return None;
     }
@@ -684,6 +717,19 @@ mod tests {
 
     fn find<'a>(status: &'a TailscaleStatus, name: &str) -> &'a Device {
         status.devices.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("{name} missing"))
+    }
+
+    #[test]
+    fn parses_a_status_with_a_warning_around_it() {
+        let wrapped = format!("Warning: client version \"1.90.0\" != tailscaled server version \"1.88.0\"\n{FIXTURE}\n");
+        let status = parse_status(wrapped.as_bytes()).unwrap();
+        assert!(status.available);
+        assert_eq!(status.devices.len(), 9);
+        // Still not readable: no JSON, or braces around something that is not JSON.
+        assert!(parse_status(b"").is_none());
+        assert!(parse_status(b"The Tailscale CLI failed to start").is_none());
+        assert!(parse_status(b"oops } and { nope").is_none());
+        assert!(parse_status(b"{ not json }").is_none());
     }
 
     #[test]
