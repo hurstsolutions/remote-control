@@ -4,7 +4,15 @@ import { button, h } from "../dom";
 import { DIRECT_MAC_SUMMARY, OLDER_MAC_IGNORED, OLDER_MAC_WARNING, messageOf } from "../errors";
 import type { Connection, Protocol, SavedConnection } from "../ipc";
 import type { Platform } from "../platform";
-import { DEFAULT_PORT, DEFAULT_SSH_PORT, blankConnection, passwordClearedByEdit, pinnedIdentityAfterEdit } from "../state";
+import {
+  DEFAULT_PORT,
+  DEFAULT_SSH_PORT,
+  allowOlderMacAfterEdit,
+  blankConnection,
+  passwordClearedByEdit,
+  pinnedIdentityAfterEdit,
+  sameService,
+} from "../state";
 import { parsePort, validateEditor, type EditorField } from "./editor-logic";
 
 let fieldCounter = 0;
@@ -173,7 +181,19 @@ export async function openEditor(
   olderMac.input.id = `field-${++fieldCounter}`;
   const olderMacWarning = h("p", { class: "field-hint", text: OLDER_MAC_WARNING });
   const olderMacIgnored = h("p", { class: "notice", text: OLDER_MAC_IGNORED });
-  const olderMacRow = h("div", { class: "form-group older-mac" }, olderMac.row, olderMacWarning, olderMacIgnored);
+  // Pointing an existing connection at another Mac turns the setting off (the backend does too).
+  const olderMacRetargeted = h("p", {
+    class: "notice",
+    text: "The address changed, so this setting is off for the new Mac. Save, then edit the connection again to turn it on for that Mac.",
+  });
+  const olderMacRow = h(
+    "div",
+    { class: "form-group older-mac" },
+    olderMac.row,
+    olderMacWarning,
+    olderMacIgnored,
+    olderMacRetargeted,
+  );
   const macOnly = h("div", { class: "form-group" }, tunnel.row, sshPort.row, tunnelNote, olderMacRow);
 
   const saveError = h("p", { class: "notice notice-error", attrs: { role: "alert" } });
@@ -243,9 +263,18 @@ export async function openEditor(
     macOnly.hidden = !mac;
     sshPort.row.hidden = !tunnel.input.checked;
     olderMacRow.hidden = tunnel.input.checked;
+    // The backend forgets that a Mac did verified sign-in, and the opt-in to the older sign-in,
+    // when the address changes (not when only the tunnel does).
+    const sameMac = existing === null || sameService(existing, draftOf());
+    if (!sameMac && !olderMac.input.disabled) {
+      olderMac.input.checked = false;
+      olderMac.input.disabled = true;
+    } else if (sameMac && olderMac.input.disabled) {
+      olderMac.input.disabled = false;
+      olderMac.input.checked = start.allow_older_mac_sign_in;
+    }
+    olderMacRetargeted.hidden = sameMac;
     olderMacWarning.classList.toggle("field-warn", olderMac.input.checked);
-    // The backend forgets that a Mac did verified sign-in when the address changes.
-    const sameMac = existing !== null && pinnedIdentityAfterEdit({ ...existing, pinned_identity: "x" }, draftOf()) !== null;
     olderMacIgnored.hidden = !(existing?.srp_seen && sameMac && olderMac.input.checked);
     tunnelNote.classList.toggle("notice-warn", !tunnel.input.checked);
     tunnelNote.textContent = tunnel.input.checked
@@ -315,6 +344,7 @@ export async function openEditor(
       }
       const draft = draftOf();
       draft.pinned_identity = pinnedIdentityAfterEdit(existing, draft);
+      draft.allow_older_mac_sign_in = allowOlderMacAfterEdit(existing, draft);
       try {
         return await api.saveConnection(draft);
       } catch (error) {

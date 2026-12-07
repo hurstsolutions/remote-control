@@ -1,5 +1,6 @@
 // Plain-language text for session errors. Pure: no DOM.
 import type { Connection, ErrorKind, IdentityMismatch, SessionError } from "./ipc";
+import { cleanDetail } from "./text";
 
 export interface ErrorText {
   headline: string;
@@ -221,7 +222,7 @@ export function describeError(error: SessionError, target: Target): ErrorText {
  * when a saved password was refused or unreadable, nothing for the plain "none saved" case.
  */
 export function passwordRequiredNote(error: SessionError): string | null {
-  return /keychain|removed/i.test(error.detail) ? error.detail : null;
+  return /keychain|removed|recognize/i.test(error.detail) ? cleanDetail(error.detail) || null : null;
 }
 
 /** Turn whatever a rejected call produced into a SessionError. */
@@ -260,6 +261,6 @@ function identityOf(value: unknown): IdentityMismatch | null {
 
 /** A short message for a failed non-session call (saving, deleting, log actions). */
 export function messageOf(value: unknown): string {
-  if (typeof value === "string") return value;
-  return toSessionError(value).detail || "Unknown error";
+  const text = typeof value === "string" ? value : toSessionError(value).detail;
+  return cleanDetail(text) || "Unknown error";
 }

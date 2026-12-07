@@ -206,3 +206,14 @@ describe("toSessionError", () => {
     expect(messageOf(null)).toBe("Unknown error");
   });
 });
+
+describe("text from the backend and servers", () => {
+  it("is cleaned and cut before it is shown", () => {
+    expect(messageOf({ kind: "other", detail: "bad\u202Ename\u200B" })).toBe("badname");
+    expect(messageOf("x".repeat(2000)).length).toBeLessThanOrEqual(500);
+    expect(messageOf({ kind: "other", detail: "\u200B" })).toBe("Unknown error");
+    const note = passwordRequiredNote({ kind: "password_required", detail: `keychain \u202Elocked ${"y".repeat(900)}` });
+    expect(note?.startsWith("keychain locked")).toBe(true);
+    expect(Array.from(note ?? "")).toHaveLength(500);
+  });
+});

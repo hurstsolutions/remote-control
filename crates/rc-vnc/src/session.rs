@@ -28,11 +28,17 @@ const MAX_FRAME_PIXELS: usize = 512 * 1024;
 const DIFF_TILE: usize = 64;
 /// Larger clipboard text from the server is dropped (read past, never buffered).
 const MAX_CUT_TEXT: u32 = 1024 * 1024;
+/// Largest side of a standard (RFB Cursor pseudo-encoding) cursor. Not cached: one at a time.
 const MAX_CURSOR_SIDE: usize = 2048;
-/// Largest compressed Apple cursor image we accept.
-const MAX_CURSOR_IMAGE: u32 = 16 * 1024 * 1024;
+/// Largest side of an Apple cursor (0x450). macOS cursors are at most 256 px at 2x; these are
+/// cached, so the bound keeps the cache small (512x512 RGBA = 1 MiB per shape).
+const MAX_APPLE_CURSOR_SIDE: usize = 512;
+/// Largest compressed Apple cursor image we accept (a 512x512 image inflates to 1.25 MiB).
+const MAX_CURSOR_IMAGE: u32 = 2 * 1024 * 1024;
 /// Apple cursor shapes kept for re-selection.
 const MAX_CURSOR_CACHE: usize = 256;
+/// Total RGBA bytes the Apple cursor cache may hold.
+const MAX_CURSOR_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The session's byte stream: the socket as is, or inside Apple's encrypted record layer.
 enum Transport<S> {
@@ -150,7 +156,7 @@ async fn emit(events: &mpsc::Sender<SessionEvent>, ev: SessionEvent) -> Result<(
 }
 
 /// During the handshake the only input that matters is Close (or the front end going away).
-async fn wait_for_close(input: &mut mpsc::UnboundedReceiver<SessionInput>) {
+pub(crate) async fn wait_for_close(input: &mut mpsc::UnboundedReceiver<SessionInput>) {
     loop {
         match input.recv().await {
             None | Some(SessionInput::Close) => return,
@@ -161,6 +167,7 @@ async fn wait_for_close(input: &mut mpsc::UnboundedReceiver<SessionInput>) {
 
 /// Handshake then run until the session ends. `Ok(())` and the two quiet error variants mean a
 /// clean close.
+#[allow(clippy::too_many_arguments)] // `stage` and `credentials_sent` are out-parameters.
 pub(crate) async fn session<S>(
     mut stream: S,
     config: &VncConfig,
@@ -168,14 +175,17 @@ pub(crate) async fn session<S>(
     events: &mpsc::Sender<SessionEvent>,
     input: &mut mpsc::UnboundedReceiver<SessionInput>,
     stage: &mut &'static str,
+    credentials_sent: &mut bool,
     encodings: &[i32],
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let done = {
-        let handshake =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, hs::handshake(&mut stream, config, options, events, stage));
+        let handshake = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            hs::handshake(&mut stream, config, options, events, stage, credentials_sent),
+        );
         tokio::select! {
             r = handshake => match r {
                 Ok(r) => r?,
@@ -241,7 +251,7 @@ where
         warned_oob: false,
         updates: 0,
         apple: done.apple,
-        cursors: HashMap::new(),
+        cursors: CursorCache::default(),
         stats: Stats::new(),
         shown: Shown::new(init.width as usize, init.height as usize),
     };
@@ -354,9 +364,51 @@ struct Reader<'a, R> {
     /// Speaking Apple's 003.889: Apple messages and metadata encodings may appear.
     apple: bool,
     /// Apple cursor cache (encoding 0x450): id -> shape.
-    cursors: HashMap<u32, CursorShape>,
+    cursors: CursorCache,
     stats: Stats,
     shown: Shown,
+}
+
+/// Apple's cursor cache (encoding 0x450): id -> shape, bounded in count and in total bytes. When
+/// a new shape would go past either bound the cache is emptied (the Mac resends a shape whose id
+/// it selects and we do not know only by keeping the current cursor, which is harmless).
+#[derive(Default)]
+struct CursorCache {
+    shapes: HashMap<u32, CursorShape>,
+    /// Sum of the RGBA bytes in `shapes`.
+    bytes: usize,
+}
+
+fn shape_bytes(shape: &CursorShape) -> usize {
+    match shape {
+        CursorShape::Bitmap { rgba, .. } => rgba.len(),
+        _ => 0,
+    }
+}
+
+impl CursorCache {
+    fn get(&self, id: u32) -> Option<&CursorShape> {
+        self.shapes.get(&id)
+    }
+
+    fn insert(&mut self, id: u32, shape: CursorShape) {
+        if let Some(old) = self.shapes.remove(&id) {
+            self.bytes -= shape_bytes(&old);
+        }
+        let size = shape_bytes(&shape);
+        if self.shapes.len() >= MAX_CURSOR_CACHE || self.bytes + size > MAX_CURSOR_CACHE_BYTES {
+            debug!(shapes = self.shapes.len(), bytes = self.bytes, "Apple cursor cache full; emptied");
+            self.shapes.clear();
+            self.bytes = 0;
+        }
+        self.bytes += size;
+        self.shapes.insert(id, shape);
+    }
+}
+
+/// Whether an Apple cursor image header is within bounds (sides, compressed size).
+fn apple_cursor_plausible(w: usize, h: usize, len: u32) -> bool {
+    len <= MAX_CURSOR_IMAGE && w > 0 && h > 0 && w <= MAX_APPLE_CURSOR_SIDE && h <= MAX_APPLE_CURSOR_SIDE
 }
 
 /// A copy of what the window has been sent, to skip blocks a server resends unchanged.
@@ -378,18 +430,60 @@ impl Shown {
     /// Hash the whole block whose top-left corner is (tx, ty) (clipped to the framebuffer); if it
     /// differs from what was last sent, record it and return true.
     fn update(&mut self, fb: &Framebuffer, tx: usize, ty: usize) -> bool {
-        use std::hash::Hasher as _;
         let w = DIFF_TILE.min(fb.width() - tx);
         let h = DIFF_TILE.min(fb.height() - ty);
-        let mut hasher = std::hash::DefaultHasher::new();
+        let mut hash = TileHash::new();
         for row in ty..ty + h {
-            hasher.write(fb.row(tx, row, w));
+            hash.write(fb.row(tx, row, w));
         }
-        let hash = Some(hasher.finish());
+        let hash = Some(hash.finish());
         let slot = &mut self.tiles[(ty / DIFF_TILE) * self.cols + tx / DIFF_TILE];
         let changed = *slot != hash;
         *slot = hash;
         changed
+    }
+}
+
+/// A fast non-cryptographic 64-bit hash for `Shown` (it runs over every pixel of every update):
+/// FxHash-style rotate/xor/multiply per 8-byte word, finished with MurmurHash3's 64-bit mixer.
+/// Several times faster than SipHash (`DefaultHasher`). It is not collision resistant against a
+/// chosen input, but the only input is the server's own picture and a collision only skips
+/// repainting one block until it changes again, so speed wins here.
+struct TileHash(u64);
+
+impl TileHash {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    fn new() -> Self {
+        TileHash(0)
+    }
+
+    #[inline]
+    fn word(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(Self::K);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for c in &mut words {
+            self.word(u64::from_le_bytes(c.try_into().expect("8-byte chunk")));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            // Mark the length so a short tail differs from the same bytes followed by zeros.
+            self.word(u64::from_le_bytes(last) ^ ((rest.len() as u64) << 59));
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
     }
 }
 
@@ -723,7 +817,7 @@ impl<R: AsyncRead + Unpin> Reader<'_, R> {
         let id = self.rd.read_u32().await?;
         let len = self.rd.read_u32().await?;
         if len == 0 {
-            match self.cursors.get(&id) {
+            match self.cursors.get(id) {
                 Some(shape) => return emit(self.events, SessionEvent::Cursor(shape.clone())).await,
                 None => {
                     debug!(id, "Apple cursor: select for an unknown id; keeping the current cursor");
@@ -731,7 +825,7 @@ impl<R: AsyncRead + Unpin> Reader<'_, R> {
                 }
             }
         }
-        if len > MAX_CURSOR_IMAGE || w == 0 || h == 0 || w > MAX_CURSOR_SIDE || h > MAX_CURSOR_SIDE {
+        if !apple_cursor_plausible(w, h, len) {
             return proto(format!("implausible Apple cursor image: {w}x{h}, {len} compressed bytes"));
         }
         let mut deflated = Vec::new();
@@ -760,9 +854,6 @@ impl<R: AsyncRead + Unpin> Reader<'_, R> {
             hot_y: hot_y.min(h - 1) as u16,
             rgba,
         };
-        if self.cursors.len() >= MAX_CURSOR_CACHE {
-            self.cursors.clear();
-        }
         self.cursors.insert(id, shape.clone());
         emit(self.events, SessionEvent::Cursor(shape)).await
     }
@@ -801,5 +892,84 @@ impl<R: AsyncRead + Unpin> Reader<'_, R> {
         // ServerCutText is Latin-1 by definition.
         let text: String = bytes.iter().map(|&b| b as char).collect();
         emit(self.events, SessionEvent::Clipboard(text)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bitmap(side: usize) -> CursorShape {
+        CursorShape::Bitmap {
+            width: side as u16,
+            height: side as u16,
+            hot_x: 0,
+            hot_y: 0,
+            rgba: vec![0xff; side * side * 4],
+        }
+    }
+
+    /// Security audit round 4: a hostile Mac sending 255 distinct maximum-size cursors must not
+    /// make the cache hold more than its byte budget.
+    #[test]
+    fn apple_cursor_cache_is_bounded_in_bytes() {
+        let mut cache = CursorCache::default();
+        for id in 0..1000u32 {
+            cache.insert(id, bitmap(MAX_APPLE_CURSOR_SIDE));
+            assert!(cache.bytes <= MAX_CURSOR_CACHE_BYTES, "{} bytes after {id}", cache.bytes);
+            assert!(cache.shapes.len() <= MAX_CURSOR_CACHE);
+            assert_eq!(cache.bytes, cache.shapes.values().map(shape_bytes).sum::<usize>());
+            assert!(cache.get(id).is_some(), "the newest shape is always kept");
+        }
+        // Many tiny shapes: bounded by count.
+        for id in 0..1000u32 {
+            cache.insert(id, bitmap(1));
+            assert!(cache.shapes.len() <= MAX_CURSOR_CACHE);
+        }
+        // Replacing a shape under the same id does not double-count it.
+        let mut cache = CursorCache::default();
+        for _ in 0..100 {
+            cache.insert(7, bitmap(MAX_APPLE_CURSOR_SIDE));
+        }
+        assert_eq!(cache.shapes.len(), 1);
+        assert_eq!(cache.bytes, MAX_APPLE_CURSOR_SIDE * MAX_APPLE_CURSOR_SIDE * 4);
+    }
+
+    #[test]
+    fn tile_hash_sees_single_pixel_changes() {
+        let hash = |rows: &[Vec<u8>]| {
+            let mut h = TileHash::new();
+            for r in rows {
+                h.write(r);
+            }
+            h.finish()
+        };
+        let base: Vec<Vec<u8>> = (0..64).map(|r| (0..256).map(|i| (r * 7 + i) as u8).collect()).collect();
+        let reference = hash(&base);
+        let mut seen = HashSet::new();
+        seen.insert(reference);
+        for r in [0, 31, 63] {
+            for i in [0, 1, 128, 255] {
+                let mut changed = base.clone();
+                changed[r][i] ^= 1;
+                assert!(seen.insert(hash(&changed)), "row {r} byte {i}");
+            }
+        }
+        // Odd widths (a 4-byte tail) are hashed too.
+        let mut a = TileHash::new();
+        a.write(&[1, 2, 3, 4]);
+        let mut b = TileHash::new();
+        b.write(&[1, 2, 3, 5]);
+        assert_ne!(a.finish(), b.finish());
+    }
+
+    #[test]
+    fn apple_cursor_size_limits() {
+        assert!(apple_cursor_plausible(256, 256, 1000));
+        assert!(apple_cursor_plausible(MAX_APPLE_CURSOR_SIDE, MAX_APPLE_CURSOR_SIDE, MAX_CURSOR_IMAGE));
+        assert!(!apple_cursor_plausible(MAX_APPLE_CURSOR_SIDE + 1, 16, 1000));
+        assert!(!apple_cursor_plausible(16, 2048, 1000));
+        assert!(!apple_cursor_plausible(0, 16, 1000));
+        assert!(!apple_cursor_plausible(16, 16, MAX_CURSOR_IMAGE + 1));
     }
 }

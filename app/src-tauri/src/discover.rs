@@ -31,25 +31,20 @@ pub struct Subnet {
 pub struct SubnetStore {
     path: PathBuf,
     subnets: Vec<Subnet>,
+    /// Why the file could not be read. Set, the list is never saved, so the file isn't overwritten.
+    unreadable: Option<String>,
 }
 
 impl SubnetStore {
-    /// A missing file is an empty list; an unreadable one is kept aside.
+    /// A missing file is an empty list. Entries that are unreadable or fail the checks are kept
+    /// aside (see [`private_fs::read_list`]); a file that cannot be read at all is never saved over.
     pub fn load(path: PathBuf) -> Self {
-        let subnets = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Vec<Subnet>>(&bytes) {
-                // Whatever is on disk passes the same checks as what the UI sends.
-                Ok(list) => list.into_iter().filter_map(|s| validate_one(s).ok()).take(MAX_SUBNETS).collect(),
-                Err(error) => {
-                    let backup = path.with_extension("json.corrupt");
-                    tracing::error!(%error, backup = %backup.display(), "subnets file is unreadable; keeping a copy");
-                    let _ = std::fs::rename(&path, backup);
-                    Vec::new()
-                }
-            },
-            Err(_) => Vec::new(),
+        // Whatever is on disk passes the same checks as what the UI sends.
+        let (subnets, unreadable) = match private_fs::read_list(&path, "subnets", |s: Subnet| validate_one(s).ok()) {
+            Ok(list) => (list.into_iter().take(MAX_SUBNETS).collect(), None),
+            Err(why) => (Vec::new(), Some(why)),
         };
-        Self { path, subnets }
+        Self { path, subnets, unreadable }
     }
 
     pub fn list(&self) -> Vec<Subnet> {
@@ -58,6 +53,9 @@ impl SubnetStore {
 
     /// Validate and replace the whole list.
     pub fn replace(&mut self, incoming: Vec<Subnet>) -> Result<Vec<Subnet>, String> {
+        if let Some(why) = &self.unreadable {
+            return Err(format!("Couldn't read your saved subnets file ({why}); not saving so it isn't overwritten."));
+        }
         let list = validate(incoming)?;
         let json = serde_json::to_vec_pretty(&list).map_err(|e| e.to_string())?;
         private_fs::write_atomic(&self.path, &json)?;
@@ -465,6 +463,32 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_saved_subnets_are_kept_aside_and_an_unreadable_file_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("rc-subnets-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        private_fs::create_dir(&dir).unwrap();
+        let path = dir.join("subnets.json");
+        std::fs::write(&path, br#"[{"id":"a","cidr":"10.0.0.0/24"},{"id":"b","cidr":"not a range"},7]"#).unwrap();
+        let store = SubnetStore::load(path.clone());
+        assert_eq!(store.list().len(), 1);
+        let backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("subnets.json.corrupt-"))
+            .expect("leftovers kept");
+        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(backup).unwrap()).unwrap();
+        assert_eq!(kept.as_array().unwrap().len(), 2);
+
+        let blocked = dir.join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+        let mut store = SubnetStore::load(blocked.clone());
+        let error = store.replace(vec![subnet("10.0.0.0/24")]).unwrap_err();
+        assert!(error.contains("not saving so it isn't overwritten"), "{error}");
+        assert!(blocked.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -56,13 +56,20 @@ fn describe_types(types: &[u8]) -> String {
     types.iter().map(|t| format!("{t} ({})", security_type_name(*t))).collect::<Vec<_>>().join(", ")
 }
 
-/// Text from the server: UTF-8 if valid, otherwise Latin-1. Control characters are dropped.
-pub(crate) fn decode_text(bytes: &[u8]) -> String {
+/// Longest refusal / failure reason kept from the server, in characters.
+pub(crate) const MAX_REASON_CHARS: usize = 300;
+/// Longest desktop name kept from the server, in characters.
+pub(crate) const MAX_NAME_CHARS: usize = 128;
+
+/// Text from the server: UTF-8 if valid, otherwise Latin-1. Control characters and hidden or
+/// text-reordering characters (bidi overrides and isolates, zero-width characters; see
+/// [`rc_types::is_unsafe_char`]) are dropped, and at most `max_chars` characters are kept.
+pub(crate) fn decode_text(bytes: &[u8], max_chars: usize) -> String {
     let s = match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
         Err(_) => bytes.iter().map(|&b| b as char).collect(),
     };
-    s.chars().filter(|c| !c.is_control()).collect()
+    s.chars().filter(|c| !rc_types::is_unsafe_char(*c)).take(max_chars).collect()
 }
 
 /// The server's native pixel format, logged for diagnostics only (we always set our own).
@@ -140,7 +147,7 @@ async fn read_reason<S: AsyncRead + Unpin>(s: &mut S) -> Result<String> {
     }
     let mut buf = vec![0u8; len as usize];
     s.read_exact(&mut buf).await?;
-    Ok(decode_text(&buf))
+    Ok(decode_text(&buf, MAX_REASON_CHARS))
 }
 
 /// Parse the 12-byte "RFB xxx.yyy\n" greeting.
@@ -327,13 +334,15 @@ fn account_downgrade(offered: &[u8]) -> VncError {
 }
 
 /// Run the whole handshake. `stage` is kept up to date so that errors and timeouts can say
-/// where things stopped.
+/// where things stopped. `credentials_sent` is set just before the first byte derived from the
+/// credentials (or the username) is written; until then a dropped connection is safe to retry.
 pub(crate) async fn handshake<S>(
     s: &mut S,
     config: &VncConfig,
     options: &VncOptions,
     events: &mpsc::Sender<SessionEvent>,
     stage: &mut &'static str,
+    credentials_sent: &mut bool,
 ) -> Result<Handshake>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -460,6 +469,7 @@ where
             if password.len() > 8 {
                 info!("VNC password is longer than 8 bytes; only the first 8 are used by the protocol");
             }
+            *credentials_sent = true;
             s.write_all(&auth::vnc_des_response(password, &challenge)).await?;
             s.flush().await?;
         }
@@ -486,6 +496,7 @@ where
                 password(config),
             )?;
             debug!(response_len = response.message.len(), "Apple auth: sending encrypted credentials and public key");
+            *credentials_sent = true;
             s.write_all(&response.message).await?;
             s.flush().await?;
             // MD5(shared secret): also the wrap key for the encrypted session's first rekey.
@@ -509,6 +520,7 @@ where
                 debug!(bits = key.bits(), "SRP (type 33): the Mac's RSA key");
                 let packet = srp::rsa1_identity_packet(&key, username)?;
                 debug!(bytes = packet.len(), "SRP (type 33): sending the encrypted identity message");
+                *credentials_sent = true;
                 s.write_all(&packet).await?;
                 s.flush().await?;
                 let body = read_srp_message(s, "challenge", srp::MAX_MESSAGE).await?;
@@ -527,6 +539,7 @@ where
             } else {
                 let identity = srp::identity_message(username);
                 debug!(bytes = identity.len(), "SRP: sending the identity message");
+                *credentials_sent = true;
                 s.write_all(&identity).await?;
                 s.flush().await?;
                 let len = s.read_u32().await?;
@@ -682,15 +695,15 @@ where
                     "extended ServerInit"
                 );
                 extended = Some(ext);
-                decode_text(name)
+                decode_text(name, MAX_NAME_CHARS)
             }
             None => {
                 warn!(name_len, "asked for the extended ServerInit, but the name field is too short to hold it");
-                decode_text(&raw_name)
+                decode_text(&raw_name, MAX_NAME_CHARS)
             }
         }
     } else {
-        decode_text(&raw_name)
+        decode_text(&raw_name, MAX_NAME_CHARS)
     };
     info!(width, height, name = %name, shared = config.shared, "ServerInit");
     info!(native_pixel_format = ?PixelFormat::parse(&pf), "server's native pixel format (we request 32bpp BGRX)");
@@ -904,8 +917,14 @@ mod tests {
 
     #[test]
     fn text_decoding() {
-        assert_eq!(decode_text("Zoë's Mac".as_bytes()), "Zoë's Mac");
-        assert_eq!(decode_text(&[b'Z', b'o', 0xeb]), "Zoë");
-        assert_eq!(decode_text(b"a\0b\n"), "ab");
+        let d = |b: &[u8]| decode_text(b, MAX_NAME_CHARS);
+        assert_eq!(d("Zoë's Mac".as_bytes()), "Zoë's Mac");
+        assert_eq!(d(&[b'Z', b'o', 0xeb]), "Zoë");
+        assert_eq!(d(b"a\0b\n"), "ab");
+        // Bidi overrides / isolates and zero-width characters cannot disguise the text.
+        assert_eq!(d("Mac\u{202E}gpj.exe\u{2066}x\u{2069}\u{200B}\u{FEFF}".as_bytes()), "Macgpj.exex");
+        // Length caps, in characters (not bytes).
+        assert_eq!(d("é".repeat(1000).as_bytes()).chars().count(), MAX_NAME_CHARS);
+        assert_eq!(decode_text("r".repeat(5000).as_bytes(), MAX_REASON_CHARS).len(), MAX_REASON_CHARS);
     }
 }

@@ -5182,6 +5182,7 @@ dependencies = [
  "dns-lookup",
  "getrandom 0.3.4",
  "ironrdp-server",
+ "rc-types",
  "rcgen",
  "serde",
  "serde_json",
@@ -5214,6 +5215,7 @@ dependencies = [
  "rc-types",
  "rcgen",
  "sha2 0.10.9",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -5261,6 +5263,7 @@ dependencies = [
  "serde",
  "sha1 0.11.0",
  "sha2 0.11.1",
+ "socket2",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
@@ -5382,6 +5385,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

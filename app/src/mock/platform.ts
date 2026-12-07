@@ -520,6 +520,10 @@ function presentedIdentity(id: string): string {
   return PRESENTED[id] ?? DEFAULT_IDENTITY;
 }
 
+function sameService(a: Connection, b: Connection): boolean {
+  return a.protocol === b.protocol && a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
+}
+
 function sameTarget(a: Connection, b: Connection): boolean {
   return (
     a.protocol === b.protocol &&
@@ -883,7 +887,11 @@ const mockApi: Api = {
     const target = existing !== undefined && sameTarget(existing, saved);
     const account = existing !== undefined && existing.username === saved.username && existing.domain.toLowerCase() === saved.domain.toLowerCase();
     saved.pinned_identity = existing && target ? existing.pinned_identity : null;
-    saved.srp_seen = existing !== undefined && target && existing.srp_seen;
+    // What was learned about the Mac stays with it whether or not the tunnel is used; the opt-in
+    // to the older sign-in does not follow the connection to another machine.
+    const service = existing !== undefined && sameService(existing, saved);
+    saved.srp_seen = service && existing.srp_seen;
+    if (existing !== undefined && !service) saved.allow_older_mac_sign_in = false;
     let passwordCleared = false;
     if (connection.id !== "" && (!target || !account)) {
       passwordCleared = existing !== undefined && savedPasswords.has(saved.id);

@@ -208,3 +208,50 @@ pub fn session_channels() -> (SessionIo, SessionHandle) {
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     (SessionIo { events: ev_tx, input: in_rx }, SessionHandle { events: ev_rx, input: in_tx })
 }
+
+// ── Text from the network ────────────────────────────────────────────────────
+
+/// Characters that are invisible or reorder text: Unicode format characters (category Cf, such
+/// as bidi overrides and zero-width characters), line and paragraph separators, and the
+/// interlinear annotation and object replacement marks, plus characters that render blank
+/// (Hangul fillers, braille blank, combining grapheme joiner, variation selectors). A small explicit list instead of a
+/// Unicode tables crate.
+pub fn is_hidden_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFA0}'
+            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFC}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// Whether a character from outside is dropped before showing it: controls and hidden characters.
+pub fn is_unsafe_char(c: char) -> bool {
+    c.is_control() || is_hidden_char(c)
+}

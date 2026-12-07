@@ -12,6 +12,7 @@ import { InputController } from "../remote/input";
 import { RemoteScreen } from "../remote/screen";
 import { lockState, type LockLevel, type SecurityLayer } from "../security";
 import { hostLabel, pinnedIdentityAfterEdit, type ConnectionStore } from "../state";
+import { cleanDetail, sessionSubtitle } from "../text";
 import { askPassword } from "./password";
 
 export interface SessionHost {
@@ -350,7 +351,7 @@ export class SessionView {
   private onEvent(event: SessionEvent): void {
     switch (event.type) {
       case "status":
-        if (this.state === "connecting") this.showConnecting(event.text);
+        if (this.state === "connecting") this.showConnecting(cleanDetail(event.text, 200));
         break;
       case "identity": {
         // Proven, but not saved until the sign-in succeeds.
@@ -363,7 +364,7 @@ export class SessionView {
         break;
       case "notice":
         this.notice.replaceChildren(
-          h("span", { class: "selectable", text: event.text }),
+          h("span", { class: "selectable", text: cleanDetail(event.text) }),
           button("Dismiss", () => {
             this.notice.hidden = true;
           }),
@@ -376,7 +377,7 @@ export class SessionView {
         this.overlay.replaceChildren();
         this.overlay.hidden = true;
         this.element.title = "";
-        this.subtitle.textContent = event.name ? `${hostLabel(this.connection)} - ${event.name}` : hostLabel(this.connection);
+        this.subtitle.textContent = sessionSubtitle(hostLabel(this.connection), event.name);
         this.updateSecurityButton();
         // The backend saved the identity on sign-in; refresh so a later edit keeps the pin.
         void this.host.store.reload();
@@ -706,7 +707,7 @@ export class SessionView {
     if (options.detail !== null) {
       panel.append(
         h("div", { class: "panel-detail-label", text: "Technical detail" }),
-        h("pre", { class: "panel-detail selectable", text: options.detail || "(no detail was given)", attrs: { tabindex: "0" } }),
+        h("pre", { class: "panel-detail selectable", text: cleanDetail(options.detail) || "(no detail was given)", attrs: { tabindex: "0" } }),
       );
     }
     panel.append(h("div", { class: "panel-buttons" }, ...options.buttons));

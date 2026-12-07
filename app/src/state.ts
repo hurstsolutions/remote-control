@@ -1,4 +1,5 @@
 // Shared app state: the saved connections, plus small helpers about connections.
+import { messageOf } from "./errors";
 import type { Connection, Protocol } from "./ipc";
 import type { Api } from "./platform";
 
@@ -33,6 +34,29 @@ export function hostLabel(connection: Connection): string {
   return connection.port === DEFAULT_PORT[connection.protocol]
     ? connection.host
     : `${connection.host}:${connection.port}`;
+}
+
+/**
+ * Whether both reach the same service on the same machine, with or without the SSH tunnel. What
+ * the app learned about that Mac's sign-in (srp_seen) stays with it. In step with
+ * Connection::same_service in store.rs.
+ */
+export function sameService(before: Connection, after: Connection): boolean {
+  return (
+    before.protocol === after.protocol &&
+    before.host.trim().toLowerCase() === after.host.trim().toLowerCase() &&
+    before.port === after.port
+  );
+}
+
+/**
+ * "Allow older Macs without verified sign-in" as it will be saved: it was given for one machine,
+ * so pointing an existing connection at another machine turns it off until the user opts in again
+ * (the backend does the same in decide_save).
+ */
+export function allowOlderMacAfterEdit(before: Connection | null, after: Connection): boolean {
+  if (!before) return after.allow_older_mac_sign_in;
+  return sameService(before, after) && after.allow_older_mac_sign_in;
 }
 
 /**
@@ -81,7 +105,7 @@ export class ConnectionStore {
       this.connections = await this.api.listConnections();
       this.loadError = null;
     } catch (error) {
-      this.loadError = typeof error === "string" ? error : error instanceof Error ? error.message : JSON.stringify(error);
+      this.loadError = messageOf(error);
     }
     for (const listener of this.listeners) listener();
   }

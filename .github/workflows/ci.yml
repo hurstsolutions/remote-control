@@ -39,6 +39,7 @@ jobs:
         working-directory: app
         run: |
           npm ci --ignore-scripts
+          npm audit --omit=dev --audit-level=high
           npm test
           npm run build
       - name: Rust tests

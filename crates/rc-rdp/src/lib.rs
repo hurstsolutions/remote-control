@@ -146,7 +146,15 @@ async fn session(
     let (clip_tx, mut clip_rx) = mpsc::unbounded_channel();
     let local_text = Arc::new(Mutex::new(String::new()));
 
-    let (connection, framed) = connect(&config, events.clone(), &clip_tx, &local_text).await?;
+    // Close (or the front end going away) must work during the connection too: nothing else
+    // reads `input` until the session is active.
+    let (connection, framed) = tokio::select! {
+        result = connect(&config, events.clone(), &clip_tx, &local_text) => result?,
+        () = wait_for_close(input) => {
+            info!("closed by the front end while connecting");
+            return Ok(());
+        }
+    };
     // Signed in: the password is not needed again. Dropping it wipes this copy.
     config.password = Zeroizing::default();
 
@@ -164,7 +172,28 @@ async fn session(
     active(framed, connection, events, input, &mut clip_rx, &local_text, &config).await
 }
 
+/// Until the session is active the only input that matters is Close (or the front end going away).
+async fn wait_for_close(input: &mut mpsc::UnboundedReceiver<SessionInput>) {
+    loop {
+        match input.recv().await {
+            None | Some(SessionInput::Close) => return,
+            Some(_) => debug!("input ignored while connecting"),
+        }
+    }
+}
+
 // ── Connection ───────────────────────────────────────────────────────────────
+
+/// First TCP connect attempt. A sleeping PC can take 10 to 25 s to wake up and answer.
+const TCP_FIRST_TRY: Duration = Duration::from_secs(10);
+/// Second attempt, after the first timed out (not after a refusal).
+const TCP_SECOND_TRY: Duration = Duration::from_secs(20);
+/// Everything after the TCP connect (negotiation, TLS, CredSSP, connection finalization).
+const SIGN_IN_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(45) };
+/// A Deactivation-Reactivation sequence (desktop change) must finish within this.
+const REACTIVATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// After Close, how long to wait for the server to end the session before ending it ourselves.
+const CLOSE_GRACE: Duration = Duration::from_secs(3);
 
 async fn connect(
     config: &RdpConfig,
@@ -173,28 +202,80 @@ async fn connect(
     local_text: &Arc<Mutex<String>>,
 ) -> Result<(ConnectionResult, Framed), SessionError> {
     status(events.clone(), &format!("Connecting to {}:{}", config.host, config.port)).await;
+    let tcp = tcp_connect(config, &events).await?;
+    tokio::time::timeout(SIGN_IN_TIMEOUT, sign_in(tcp, config, events, clip_tx, local_text))
+        .await
+        .map_err(|_| {
+            SessionError::new(
+                ErrorKind::Unreachable,
+                format!(
+                    "the PC stopped answering during sign-in (no progress for {} s)",
+                    SIGN_IN_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+}
 
-    let connect = async {
+/// TCP connect, with a second, longer try when the first times out (the PC may be waking up).
+async fn tcp_connect(config: &RdpConfig, events: &mpsc::Sender<SessionEvent>) -> Result<TcpStream, SessionError> {
+    let attempt = || async {
         match &config.resolved {
             Some(addrs) => TcpStream::connect(addrs.as_slice()).await,
             None => TcpStream::connect((config.host.as_str(), config.port)).await,
         }
     };
-    let tcp = tokio::time::timeout(Duration::from_secs(10), connect)
-    .await
-    .map_err(|_| {
-        SessionError::new(
-            ErrorKind::Unreachable,
-            format!("no answer from {}:{} after 10 s", config.host, config.port),
-        )
-    })?
-    .map_err(|e| {
-        SessionError::new(
-            ErrorKind::Unreachable,
-            format!("TCP connect to {}:{} failed: {e}", config.host, config.port),
-        )
+    let result = match tokio::time::timeout(TCP_FIRST_TRY, attempt()).await {
+        Ok(result) => result,
+        Err(_) => {
+            status(events.clone(), "No answer yet; the PC may be waking up\u{2026}").await;
+            tokio::time::timeout(TCP_SECOND_TRY, attempt()).await.map_err(|_| {
+                SessionError::new(
+                    ErrorKind::Unreachable,
+                    format!(
+                        "no answer from {}:{} after {} s",
+                        config.host,
+                        config.port,
+                        (TCP_FIRST_TRY + TCP_SECOND_TRY).as_secs()
+                    ),
+                )
+            })?
+        }
+    };
+    let tcp = result.map_err(|e| {
+        SessionError::new(ErrorKind::Unreachable, format!("TCP connect to {}:{} failed: {e}", config.host, config.port))
     })?;
     let _ = tcp.set_nodelay(true);
+    set_keepalive(&tcp);
+    Ok(tcp)
+}
+
+/// TCP keepalive so a dead link (sleeping PC, dropped Wi-Fi) is noticed in about 30 s instead of
+/// the OS default of hours. Best effort: failure is only logged.
+fn set_keepalive(tcp: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(15));
+    // socket2 offers the interval and probe count only on some systems (these, among others).
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android",
+        target_os = "ios",
+        target_os = "freebsd"
+    ))]
+    let keepalive = keepalive.with_interval(Duration::from_secs(5)).with_retries(3);
+    if let Err(e) = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive) {
+        debug!("could not enable TCP keepalive: {e}");
+    }
+}
+
+/// Everything after the TCP connect, up to an active connection.
+async fn sign_in(
+    tcp: TcpStream,
+    config: &RdpConfig,
+    events: mpsc::Sender<SessionEvent>,
+    clip_tx: &mpsc::UnboundedSender<ClipEvent>,
+    local_text: &Arc<Mutex<String>>,
+) -> Result<(ConnectionResult, Framed), SessionError> {
     let client_addr = tcp
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -520,9 +601,17 @@ async fn active(
     };
     let mut cleanup = tokio::time::interval(Duration::from_secs(5));
     let mut closing = false;
+    // Armed when Close is handled: a server that never ends the session (or a dead link) must not
+    // keep the window waiting.
+    let close_grace = tokio::time::sleep(CLOSE_GRACE);
+    tokio::pin!(close_grace);
 
     loop {
         let outputs = tokio::select! {
+            () = &mut close_grace, if closing => {
+                info!("the server did not end the session within {} s of logging off; closing", CLOSE_GRACE.as_secs());
+                return Ok(());
+            }
             frame = reader.read_pdu() => {
                 let (action, payload) = match frame {
                     Ok(frame) => frame,
@@ -540,8 +629,10 @@ async fn active(
                     return Ok(());
                 };
                 match message {
+                    SessionInput::Close if closing => Vec::new(),
                     SessionInput::Close => {
                         closing = true;
+                        close_grace.as_mut().reset(tokio::time::Instant::now() + CLOSE_GRACE);
                         stage.graceful_shutdown().map_err(|e| session_error("shutdown", &e))?
                     }
                     SessionInput::Resize { width, height } => {
@@ -643,14 +734,32 @@ async fn active(
                     debug!("deactivation-reactivation sequence");
                     let mut activation = activation_factory.create();
                     let mut buf = WriteBuf::new();
+                    // Input is not read during the sequence, so it must not wait forever.
+                    let deadline = tokio::time::Instant::now() + REACTIVATION_TIMEOUT;
+                    let stalled = || {
+                        SessionError::new(
+                            ErrorKind::Disconnected,
+                            format!(
+                                "the PC stopped answering while changing the desktop (no progress for {} s)",
+                                REACTIVATION_TIMEOUT.as_secs()
+                            ),
+                        )
+                    };
                     loop {
-                        let written = single_sequence_step_read(&mut reader, &mut activation, &mut buf)
-                            .await
-                            .map_err(|e| connector_error("reactivation", &e))?;
+                        let written = tokio::time::timeout_at(
+                            deadline,
+                            single_sequence_step_read(&mut reader, &mut activation, &mut buf),
+                        )
+                        .await
+                        .map_err(|_| stalled())?
+                        .map_err(|e| connector_error("reactivation", &e))?;
                         if written.size().is_some() {
-                            writer.write_all(buf.filled()).await.map_err(|e| {
-                                SessionError::new(ErrorKind::Disconnected, format!("connection lost: {e}"))
-                            })?;
+                            tokio::time::timeout_at(deadline, writer.write_all(buf.filled()))
+                                .await
+                                .map_err(|_| stalled())?
+                                .map_err(|e| {
+                                    SessionError::new(ErrorKind::Disconnected, format!("connection lost: {e}"))
+                                })?;
                         }
                         if let ConnectionActivationState::Redirected { .. } = activation.connection_activation_state() {
                             return Err(redirection_refused());
@@ -961,6 +1070,79 @@ mod tests {
     fn plaintext_leftover_before_tls_is_refused() {
         assert!(check_no_plaintext_leftover(&[]).is_ok());
         assert_eq!(check_no_plaintext_leftover(&[0x16, 3, 3]).unwrap_err().kind, ErrorKind::Security);
+    }
+
+    /// A server that accepts the TCP connection and then never says anything.
+    async fn silent_server() -> (tokio::net::TcpListener, SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, addr)
+    }
+
+    fn config_for(addr: SocketAddr) -> RdpConfig {
+        RdpConfig { resolved: Some(vec![addr]), port: addr.port(), ..test_config(true) }
+    }
+
+    /// Audit round 4: a PC that stops answering after the TCP connect ends the attempt instead of
+    /// hanging forever.
+    #[tokio::test]
+    async fn silent_server_times_out_during_sign_in() {
+        let (listener, addr) = silent_server().await;
+        let (io, mut handle) = rc_types::session_channels();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            // Keep the connection open (and silent) until the client gives up.
+            let mut error = None;
+            while let Some(event) = handle.events.recv().await {
+                if let SessionEvent::Closed { error: e } = event {
+                    error = e;
+                    break;
+                }
+            }
+            drop(socket);
+            error
+        };
+        let started = std::time::Instant::now();
+        let ((), error) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(run(config_for(addr), io), server) })
+            .await
+            .expect("the session must end on its own");
+        let error = error.expect("an error");
+        assert_eq!(error.kind, ErrorKind::Unreachable, "{error:?}");
+        assert!(error.detail.contains("stopped answering during sign-in"), "{}", error.detail);
+        assert!(started.elapsed() >= SIGN_IN_TIMEOUT);
+    }
+
+    /// Close while connecting ends the session cleanly at once.
+    #[tokio::test]
+    async fn close_during_sign_in_is_clean() {
+        let (listener, addr) = silent_server().await;
+        let (io, mut handle) = rc_types::session_channels();
+        let front_end = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            // Wait until the client is negotiating, then close.
+            loop {
+                match handle.events.recv().await {
+                    Some(SessionEvent::Status(text)) if text.contains("Negotiating") => break,
+                    Some(_) => {}
+                    None => panic!("session ended early"),
+                }
+            }
+            handle.input.send(SessionInput::Close).unwrap();
+            let closed = loop {
+                match handle.events.recv().await {
+                    Some(SessionEvent::Closed { error }) => break error,
+                    Some(_) => {}
+                    None => panic!("no Closed event"),
+                }
+            };
+            drop(socket);
+            closed
+        };
+        let ((), error) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(run(config_for(addr), io), front_end) })
+                .await
+                .expect("Close must end the session promptly");
+        assert!(error.is_none(), "{error:?}");
     }
 
     #[test]

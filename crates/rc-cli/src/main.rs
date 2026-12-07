@@ -78,6 +78,7 @@ enum Command {
         no_ssh: bool,
         /// VNC-level encryption: required, preferred or off. Default: required with --no-ssh
         /// (use off for non-Mac VNC servers on a trusted LAN), off through the SSH tunnel.
+        /// "preferred" is refused with --no-ssh (it may fall back to an unencrypted session).
         #[arg(long, value_parser = parse_encryption)]
         encryption: Option<rc_vnc::EncryptionPolicy>,
         /// Do not sign in with SRP (types 33/36); use type 30 for encrypted sessions.
@@ -141,6 +142,15 @@ async fn main() -> anyhow::Result<()> {
             common
         }
         Command::Vnc { common, port, no_ssh, ssh_port, pin, encryption, no_srp } => {
+            // Preferred silently continues unencrypted when the Mac does not encrypt, which is
+            // meant only inside the SSH tunnel (which protects the session anyway).
+            if no_ssh && encryption == Some(rc_vnc::EncryptionPolicy::Preferred) {
+                bail!(
+                    "--encryption preferred may fall back to an unencrypted session, so it is only allowed through \
+                     the SSH tunnel; with --no-ssh use --encryption required (or off for a non-Mac VNC server on a \
+                     trusted network)"
+                );
+            }
             let config = rc_vnc::VncConfig {
                 username: Some(common.user.clone()).filter(|u| !u.is_empty()),
                 password: Some(common.password.clone()).filter(|p| !p.is_empty()).map(Into::into),

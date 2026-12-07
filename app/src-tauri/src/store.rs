@@ -58,6 +58,14 @@ impl Connection {
             && (!self.ssh_tunnel || self.ssh_port == other.ssh_port)
     }
 
+    /// Whether both reach the same service on the same machine, however they get there (with or
+    /// without the SSH tunnel). What the backend learned about the machine's own sign-in
+    /// (`srp_seen`) belongs to this, so switching the tunnel never forgets it. Kept in step with
+    /// `sameService` in app/src/state.ts.
+    pub fn same_service(&self, other: &Connection) -> bool {
+        self.protocol == other.protocol && self.host.eq_ignore_ascii_case(&other.host) && self.port == other.port
+    }
+
     /// Whether both sign in as the same account (a saved password belongs to it).
     pub fn same_account(&self, other: &Connection) -> bool {
         self.username == other.username && self.domain.eq_ignore_ascii_case(&other.domain)
@@ -75,24 +83,26 @@ fn default_ssh_port() -> u16 {
 pub struct Store {
     path: PathBuf,
     connections: Vec<Connection>,
+    /// Why the file could not be read. Set, the store never saves, so the file isn't overwritten.
+    unreadable: Option<String>,
 }
 
 impl Store {
-    /// Load the store; a missing file is an empty store, an unreadable one is kept aside.
+    /// Load the store; a missing file is an empty store. Unreadable entries are kept aside (see
+    /// [`private_fs::read_list`]); a file that cannot be read at all makes the store read-only.
     pub fn load(path: PathBuf) -> Self {
-        let connections = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(list) => list,
-                Err(error) => {
-                    let backup = path.with_extension("json.corrupt");
-                    tracing::error!(%error, backup = %backup.display(), "connections file is unreadable; keeping a copy");
-                    let _ = std::fs::rename(&path, backup);
-                    Vec::new()
-                }
-            },
-            Err(_) => Vec::new(),
+        let (connections, unreadable) = match private_fs::read_list(&path, "connections", Some::<Connection>) {
+            Ok(list) => (list, None),
+            Err(why) => (Vec::new(), Some(why)),
         };
-        Self { path, connections }
+        Self { path, connections, unreadable }
+    }
+
+    /// Why saving is refused, if it is: the file could not be read at startup.
+    pub fn unreadable_message(&self) -> Option<String> {
+        self.unreadable.as_ref().map(|why| {
+            format!("Couldn't read your saved connections file ({why}); not saving so it isn't overwritten.")
+        })
     }
 
     pub fn list(&self) -> Vec<Connection> {
@@ -134,6 +144,10 @@ impl Store {
     }
 
     fn save(&self) -> Result<(), String> {
+        if let Some(message) = self.unreadable_message() {
+            tracing::error!("{message}");
+            return Err(message);
+        }
         let json = serde_json::to_vec_pretty(&self.connections).map_err(|e| e.to_string())?;
         private_fs::write_atomic(&self.path, &json)
     }
@@ -192,6 +206,37 @@ mod tests {
     }
 
     #[test]
+    fn bad_entries_are_kept_aside_and_an_unreadable_file_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("rc-store-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        private_fs::create_dir(&dir).unwrap();
+        let path = dir.join("connections.json");
+        let good = serde_json::to_value(sample("good")).unwrap();
+        let json = serde_json::json!([good, {"id": "broken", "protocol": "telnet"}]);
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let mut store = Store::load(path.clone());
+        assert_eq!(store.list().len(), 1);
+        assert!(store.unreadable_message().is_none());
+        store.upsert(sample("other")).unwrap();
+        let backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("connections.json.corrupt-"))
+            .expect("leftovers kept");
+        assert!(std::fs::read_to_string(backup).unwrap().contains("telnet"));
+
+        // A path that cannot be read as a file: read-only, saves refused, nothing written.
+        let blocked = dir.join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+        let mut store = Store::load(blocked.clone());
+        let error = store.upsert(sample("x")).unwrap_err();
+        assert!(error.contains("not saving so it isn't overwritten"), "{error}");
+        assert!(store.unreadable_message().is_some());
+        assert!(blocked.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn old_files_without_new_fields_still_load() {
         let json = r#"[{"id":"x","name":"Mac","protocol":"vnc","host":"mac.local","port":5900}]"#;
         let list: Vec<Connection> = serde_json::from_str(json).unwrap();
@@ -218,5 +263,13 @@ mod tests {
         assert!(a.same_account(&Connection { name: "y".into(), ..a.clone() }));
         assert!(!a.same_account(&Connection { username: "other".into(), ..a.clone() }));
         assert!(!a.same_account(&Connection { domain: "CORP".into(), ..a.clone() }));
+
+        // The service ignores how it is reached (the tunnel and its port).
+        assert!(a.same_service(&Connection { ssh_tunnel: false, ssh_port: 2222, ..a.clone() }));
+        assert!(a.same_service(&Connection { host: "10.0.0.5".into(), name: "z".into(), ..a.clone() }));
+        assert!(named.same_service(&Connection { host: "PC.local".into(), ..a.clone() }));
+        assert!(!a.same_service(&Connection { host: "10.0.0.6".into(), ..a.clone() }));
+        assert!(!a.same_service(&Connection { port: 3390, ..a.clone() }));
+        assert!(!a.same_service(&Connection { protocol: Protocol::Vnc, ..a.clone() }));
     }
 }

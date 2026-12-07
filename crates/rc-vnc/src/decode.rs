@@ -26,6 +26,11 @@ pub(crate) const ENC_JPEG_QUALITY_0: i32 = -32;
 
 /// Upper bound for one zlib-compressed block; a raw 5K screen is ~59 MB uncompressed.
 const MAX_COMPRESSED: u32 = 128 * 1024 * 1024;
+/// Largest Tight JPEG rectangle, in pixels. The JPEG decoder allocates its coefficient buffers
+/// from the image size before any output-size limit applies, so the size is checked first.
+/// (The other decoders work in rows or 64x64 tiles and clip to the framebuffer, so their buffers
+/// stay small whatever size a rectangle claims.)
+const MAX_JPEG_PIXELS: usize = 4096 * 4096;
 
 pub(crate) fn encoding_name(enc: i32) -> &'static str {
     match enc {
@@ -314,7 +319,19 @@ impl Decoder {
             }
             9 => {
                 let len = tight_compact_len(r).await?;
+                // Read the data first so the stream stays in sync, then refuse what cannot be
+                // decoded safely: a JPEG rectangle must lie wholly inside the framebuffer.
                 read_vec(r, len, &mut self.scratch).await?;
+                if fb.clip(x, y, w, h) != Some((x, y, w, h)) {
+                    return proto(format!(
+                        "Tight: JPEG rectangle {w}x{h} at ({x}, {y}) is not inside the {}x{} framebuffer",
+                        fb.width(),
+                        fb.height()
+                    ));
+                }
+                if w * h > MAX_JPEG_PIXELS {
+                    return proto(format!("Tight: JPEG rectangle {w}x{h} is larger than this client accepts"));
+                }
                 return tight_jpeg(&self.scratch, fb, x, y, w, h);
             }
             10..=15 => return proto(format!("Tight: invalid compression control byte {ctl:#04x}")),
@@ -452,6 +469,11 @@ fn tight_jpeg(data: &[u8], fb: &mut Framebuffer, x: usize, y: usize, w: usize, h
     let (jw, jh) = (info.width as usize, info.height as usize);
     if jw != w || jh != h {
         return proto(format!("Tight: JPEG is {jw}x{jh} but the rectangle is {w}x{h}"));
+    }
+    // Tight servers send baseline JPEG; progressive and lossless JPEGs buffer the whole image
+    // (and more) before producing output.
+    if info.coding_process != jpeg_decoder::CodingProcess::DctSequential {
+        return proto(format!("Tight: unsupported JPEG coding process {:?}", info.coding_process));
     }
     dec.set_max_decoding_buffer_size((w * h * 3).max(1));
     let pixels = dec.decode().map_err(|e| VncError::Protocol(format!("Tight: JPEG decode failed: {e}")))?;
@@ -973,6 +995,54 @@ mod tests {
         let mut r: &[u8] = &data;
         match Decoder::new().decode(&mut r, &mut fb, (0, 0, 1, 1), ENC_TIGHT).await {
             Err(VncError::Protocol(m)) => assert!(m.contains("65000x65000"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn small_jpeg(side: u16) -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 50)
+            .encode(&vec![128u8; side as usize * side as usize * 3], side, side, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        jpeg
+    }
+
+    /// Security audit round 4: the rectangle size drives the JPEG decoder's allocations, so a
+    /// JPEG rectangle outside the framebuffer is refused, after its data was read.
+    #[tokio::test]
+    async fn tight_jpeg_outside_the_framebuffer_is_refused_after_reading_it() {
+        let jpeg = small_jpeg(8);
+        let mut data = vec![0x90];
+        data.extend(compact(jpeg.len()));
+        data.extend_from_slice(&jpeg);
+        data.push(0xEE); // the next message's first byte
+        for rect in [(0, 0, 9, 8), (4, 4, 8, 8), (16, 0, 8, 8), (0, 0, 65535, 65535)] {
+            let mut fb = Framebuffer::new(8, 8);
+            let mut r: &[u8] = &data;
+            match Decoder::new().decode(&mut r, &mut fb, rect, ENC_TIGHT).await {
+                Err(VncError::Protocol(m)) => assert!(m.contains("not inside"), "{rect:?}: {m}"),
+                other => panic!("{rect:?}: {other:?}"),
+            }
+            assert_eq!(r, [0xEE], "{rect:?}: the JPEG data must have been consumed");
+        }
+        // Inside: decoded.
+        let mut fb = Framebuffer::new(8, 8);
+        run(&mut Decoder::new(), &mut fb, (0, 0, 8, 8), ENC_TIGHT, &data[..data.len() - 1]).await;
+    }
+
+    #[tokio::test]
+    async fn tight_jpeg_progressive_is_refused() {
+        let mut jpeg = small_jpeg(8);
+        // Mark the frame as progressive (SOF2): the header check refuses it before decoding.
+        let i = jpeg.windows(2).position(|p| p == [0xFF, 0xC0]).expect("SOF0");
+        jpeg[i + 1] = 0xC2;
+        let mut data = vec![0x90];
+        data.extend(compact(jpeg.len()));
+        data.extend_from_slice(&jpeg);
+        let mut fb = Framebuffer::new(8, 8);
+        let mut r: &[u8] = &data;
+        match Decoder::new().decode(&mut r, &mut fb, (0, 0, 8, 8), ENC_TIGHT).await {
+            Err(VncError::Protocol(m)) => assert!(m.contains("JPEG"), "{m}"),
             other => panic!("{other:?}"),
         }
     }

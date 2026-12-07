@@ -43,6 +43,7 @@ use sha1::{Digest, Sha1};
 use std::io;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, trace, warn};
 use zeroize::Zeroize;
@@ -295,7 +296,8 @@ impl Reader {
         let covered = len - TRAILER;
         let seq = self.cbc.seq;
         let expected = self.cbc.trailer(&self.staging[..covered]);
-        if self.staging[covered..len] != expected {
+        // Constant time: how many leading bytes of a forged trailer matched must not show.
+        if !bool::from(self.staging[covered..len].ct_eq(&expected[..])) {
             let hint = miscounted(seq, &self.staging[..covered], &self.staging[covered..len]);
             warn!(seq, len, hint, "record layer: integrity check failed");
             return Err(record_error(

@@ -273,13 +273,67 @@ pub(crate) async fn run_with_encodings<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let SessionIo { events, mut input } = io;
+    let outcome = attempt(stream, &config, &options, &events, &mut input, &encodings).await;
+    finish(outcome, &events).await;
+}
+
+/// How one connection attempt ended.
+struct Outcome {
+    /// `Err` holds a panic message.
+    result: std::result::Result<error::Result<()>, String>,
+    stage: &'static str,
+    credentials_sent: bool,
+}
+
+impl Outcome {
+    /// The connection dropped (end of file, reset) before anything derived from the credentials
+    /// was written: version exchange, security type choice, or type 33's RSA key request. Such a
+    /// drop is worth one more try (a Mac sometimes closes a fresh connection right after the RSA
+    /// key request). Never after the identity message / M1 / a password response, never in the
+    /// authentication result stage, and never for any refusal or policy decision.
+    fn is_transient_drop(&self) -> bool {
+        use std::io::ErrorKind as K;
+        let early = matches!(self.stage, proto::STAGE_VERSION | proto::STAGE_SECURITY | proto::STAGE_AUTH);
+        let dropped = match &self.result {
+            Ok(Err(error::VncError::Io(e))) => {
+                e.get_ref().is_none_or(|inner| !inner.is::<record::RecordError>())
+                    && matches!(
+                        e.kind(),
+                        K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe
+                    )
+            }
+            _ => false,
+        };
+        early && dropped && !self.credentials_sent
+    }
+}
+
+/// Run one session attempt over `stream`.
+async fn attempt<S>(
+    stream: S,
+    config: &VncConfig,
+    options: &VncOptions,
+    events: &tokio::sync::mpsc::Sender<SessionEvent>,
+    input: &mut tokio::sync::mpsc::UnboundedReceiver<rc_types::SessionInput>,
+    encodings: &[i32],
+) -> Outcome
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     info!(?config, ?options, "starting VNC session");
     let mut stage = proto::STAGE_VERSION;
-    let outcome = {
-        let fut = session::session(stream, &config, &options, &events, &mut input, &mut stage, &encodings);
+    let mut credentials_sent = false;
+    let result = {
+        let fut = session::session(stream, config, options, events, input, &mut stage, &mut credentials_sent, encodings);
         catch_panic(fut).await
     };
-    let error = match outcome {
+    Outcome { result, stage, credentials_sent }
+}
+
+/// Report how the session ended: exactly one `Closed`, the last event.
+async fn finish(outcome: Outcome, events: &tokio::sync::mpsc::Sender<SessionEvent>) {
+    let stage = outcome.stage;
+    let error = match outcome.result {
         Ok(Ok(())) => None,
         Ok(Err(e)) => e.into_session_error(stage),
         Err(panic_msg) => {
@@ -310,6 +364,10 @@ pub async fn connect_and_run_with_options(host: &str, port: u16, config: VncConf
 /// [`connect_and_run_with_options`], connecting to `resolved` (addresses `host` already resolved
 /// to, which the caller checked) instead of looking `host` up again. `host` is then only shown in
 /// messages. `None` resolves `host`.
+///
+/// If the connection drops before anything derived from the credentials was sent (see
+/// `Outcome::is_transient_drop`), or the TCP connect is reset, the whole connection is tried once
+/// more after [`RETRY_DELAY`], with a `Status` saying so.
 pub async fn connect_to_and_run_with_options(
     host: &str,
     port: u16,
@@ -318,31 +376,102 @@ pub async fn connect_to_and_run_with_options(
     options: VncOptions,
     io: SessionIo,
 ) {
+    let SessionIo { events, mut input } = io;
+    let encodings = session::encodings_from_env();
     info!(host, port, ?resolved, encryption = ?options.encryption, "connecting to VNC server");
-    if io.events.send(SessionEvent::Status(format!("Connecting to {host}:{port}"))).await.is_err() {
+    if events.send(SessionEvent::Status(format!("Connecting to {host}:{port}"))).await.is_err() {
         return;
     }
-    let tcp = async {
-        match resolved {
-            Some(addrs) => tokio::net::TcpStream::connect(addrs).await,
-            None => tokio::net::TcpStream::connect((host, port)).await,
-        }
-    };
-    let connect = tokio::time::timeout(CONNECT_TIMEOUT, tcp).await;
-    let detail = match connect {
-        Ok(Ok(stream)) => {
-            if let Err(e) = stream.set_nodelay(true) {
-                warn!("could not set TCP_NODELAY: {e}");
+    let mut retried = false;
+    loop {
+        let tcp = async {
+            match resolved {
+                Some(addrs) => tokio::net::TcpStream::connect(addrs).await,
+                None => tokio::net::TcpStream::connect((host, port)).await,
             }
-            info!(peer = ?stream.peer_addr().ok(), "TCP connection established");
-            return run_with_options(stream, config, options, io).await;
+        };
+        let connect = tokio::time::timeout(CONNECT_TIMEOUT, tcp).await;
+        let detail = match connect {
+            Ok(Ok(stream)) => {
+                if let Err(e) = stream.set_nodelay(true) {
+                    warn!("could not set TCP_NODELAY: {e}");
+                }
+                set_keepalive(&stream);
+                info!(peer = ?stream.peer_addr().ok(), "TCP connection established");
+                let outcome = attempt(stream, &config, &options, &events, &mut input, &encodings).await;
+                if !retried && outcome.is_transient_drop() {
+                    warn!(stage = outcome.stage, "the server closed the connection before sign-in; retrying once");
+                    retried = true;
+                    if !retry_pause(&events, &mut input).await {
+                        return;
+                    }
+                    continue;
+                }
+                return finish(outcome, &events).await;
+            }
+            Ok(Err(e))
+                if !retried
+                    && matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) =>
+            {
+                warn!("TCP connect to {host}:{port} was reset ({e}); retrying once");
+                retried = true;
+                if !retry_pause(&events, &mut input).await {
+                    return;
+                }
+                continue;
+            }
+            Ok(Err(e)) => format!("could not connect to {host}:{port}: {e}"),
+            Err(_) => format!("could not connect to {host}:{port}: timed out after {} s", CONNECT_TIMEOUT.as_secs()),
+        };
+        warn!("{detail}");
+        let error = Some(SessionError::new(ErrorKind::Unreachable, detail));
+        let _ = events.send(SessionEvent::Closed { error }).await;
+        return;
+    }
+}
+
+/// Pause before the single retry of [`connect_to_and_run_with_options`].
+pub(crate) const RETRY_DELAY: Duration = Duration::from_millis(1500);
+
+/// Tell the front end about the retry and wait [`RETRY_DELAY`]. `false`: stop (the front end
+/// closed, in which case the clean `Closed` was sent, or went away).
+async fn retry_pause(
+    events: &tokio::sync::mpsc::Sender<SessionEvent>,
+    input: &mut tokio::sync::mpsc::UnboundedReceiver<rc_types::SessionInput>,
+) -> bool {
+    let msg = "The Mac closed the connection; trying again\u{2026}";
+    info!("status: {msg}");
+    if events.send(SessionEvent::Status(msg.to_owned())).await.is_err() {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(RETRY_DELAY) => true,
+        _ = session::wait_for_close(input) => {
+            info!("closed by the front end before the retry");
+            let _ = events.send(SessionEvent::Closed { error: None }).await;
+            false
         }
-        Ok(Err(e)) => format!("could not connect to {host}:{port}: {e}"),
-        Err(_) => format!("could not connect to {host}:{port}: timed out after {} s", CONNECT_TIMEOUT.as_secs()),
-    };
-    warn!("{detail}");
-    let error = Some(SessionError::new(ErrorKind::Unreachable, detail));
-    let _ = io.events.send(SessionEvent::Closed { error }).await;
+        _ = events.closed() => false,
+    }
+}
+
+/// TCP keepalive so a dead link (sleeping Mac, dropped Wi-Fi) is noticed in about 30 s instead of
+/// the OS default of hours. Best effort: failure is only logged.
+fn set_keepalive(stream: &tokio::net::TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(15));
+    // socket2 offers the interval and probe count only on some systems (these, among others).
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android",
+        target_os = "ios",
+        target_os = "freebsd"
+    ))]
+    let keepalive = keepalive.with_interval(Duration::from_secs(5)).with_retries(3);
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        tracing::debug!("could not enable TCP keepalive: {e}");
+    }
 }
 
 /// Poll `fut`, turning a panic inside it into an `Err` with the panic message.

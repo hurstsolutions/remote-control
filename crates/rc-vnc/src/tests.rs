@@ -616,3 +616,166 @@ fn encoding_override_parsing() {
     let (list, _) = session::parse_encodings("tight jpeg");
     assert_eq!(list[..2], [7, -24]);
 }
+
+// ---- One retry for a connection dropped before sign-in (audit round 4) ----
+
+mod retry {
+    use super::*;
+    use crate::{connect_to_and_run_with_options, srp, EncryptionPolicy, VncOptions};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_tcp(s: &mut TcpStream, n: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; n];
+        tokio::time::timeout(T, s.read_exact(&mut buf)).await.expect("timed out reading from client").unwrap();
+        buf
+    }
+
+    async fn accept(listener: &TcpListener) -> TcpStream {
+        tokio::time::timeout(T, listener.accept()).await.expect("no connection").unwrap().0
+    }
+
+    /// Start the client against a listener on 127.0.0.1.
+    async fn start_tcp(cfg: VncConfig, options: VncOptions) -> (TcpListener, SessionHandle, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (io, handle) = session_channels();
+        let task = tokio::spawn(async move {
+            connect_to_and_run_with_options("127.0.0.1", addr.port(), Some(&[addr]), cfg, options, io).await
+        });
+        (listener, handle, task)
+    }
+
+    /// Collect events up to and including Closed; returns (statuses, error).
+    async fn statuses_until_closed(h: &mut SessionHandle) -> (Vec<String>, Option<rc_types::SessionError>) {
+        let mut statuses = Vec::new();
+        loop {
+            match next(h).await {
+                SessionEvent::Status(s) => statuses.push(s),
+                SessionEvent::Closed { error } => {
+                    assert!(tokio::time::timeout(T, h.events.recv()).await.unwrap().is_none());
+                    return (statuses, error);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn no_further_connection(listener: &TcpListener) {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.is_err(),
+            "the client must not connect again"
+        );
+    }
+
+    /// The Mac up to the client's type 33 RSA key request.
+    async fn mac_until_rsa_key_request(s: &mut TcpStream) {
+        s.write_all(b"RFB 003.889\n").await.unwrap();
+        assert_eq!(&read_tcp(s, 12).await, b"RFB 003.889\n");
+        s.write_all(&[4, 30, 33, 36, 35]).await.unwrap();
+        assert_eq!(read_tcp(s, 1).await, [33]);
+        assert_eq!(read_tcp(s, 14).await, srp::rsa1_key_request());
+    }
+
+    fn required() -> VncOptions {
+        VncOptions::default().with_encryption(EncryptionPolicy::Required)
+    }
+
+    /// What the owner saw: the Mac closed right after "asking for the Mac's RSA public key". The
+    /// client tries exactly once more (here the Mac drops it again, so the error is final).
+    #[tokio::test]
+    async fn drop_after_the_rsa_key_request_is_retried_once() {
+        let (listener, mut h, task) = start_tcp(config(Some("alice"), Some("pw")), required()).await;
+        for _ in 0..2 {
+            let mut s = accept(&listener).await;
+            mac_until_rsa_key_request(&mut s).await;
+            drop(s);
+        }
+        let (statuses, error) = statuses_until_closed(&mut h).await;
+        assert_eq!(statuses.iter().filter(|s| s.contains("trying again")).count(), 1, "{statuses:?}");
+        let error = error.expect("an error");
+        assert_eq!(error.kind, ErrorKind::Disconnected, "{error:?}");
+        assert!(error.detail.contains("authentication"), "{}", error.detail);
+        no_further_connection(&listener).await;
+        task.await.unwrap();
+    }
+
+    /// A drop before the password response is retried, and the second connection works.
+    #[tokio::test]
+    async fn drop_before_credentials_then_success() {
+        let (listener, mut h, task) = start_tcp(config(None, Some("secret")), VncOptions::default()).await;
+        // First connection: the server closes after the client picked VNC authentication.
+        let mut s = accept(&listener).await;
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        read_tcp(&mut s, 12).await;
+        s.write_all(&[1, 2]).await.unwrap();
+        assert_eq!(read_tcp(&mut s, 1).await, [2]);
+        drop(s);
+        // Second connection: a full sign-in.
+        let mut s = accept(&listener).await;
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        read_tcp(&mut s, 12).await;
+        s.write_all(&[1, 2]).await.unwrap();
+        assert_eq!(read_tcp(&mut s, 1).await, [2]);
+        let challenge = [9u8; 16];
+        s.write_all(&challenge).await.unwrap();
+        assert_eq!(read_tcp(&mut s, 16).await, auth::vnc_des_response("secret", &challenge));
+        s.write_all(&[0, 0, 0, 0]).await.unwrap();
+        assert_eq!(read_tcp(&mut s, 1).await, [1]);
+        s.write_all(&server_init(4, 2, "second try")).await.unwrap();
+        let mut saw_retry = false;
+        loop {
+            match next(&mut h).await {
+                SessionEvent::Status(m) => saw_retry |= m.contains("trying again"),
+                SessionEvent::Connected { name, .. } => {
+                    assert_eq!(name, "second try");
+                    break;
+                }
+                SessionEvent::Security { .. } => {}
+                ev => panic!("unexpected {ev:?}"),
+            }
+        }
+        assert!(saw_retry);
+        h.input.send(SessionInput::Close).unwrap();
+        assert!(expect_closed(&mut h).await.is_none());
+        task.await.unwrap();
+    }
+
+    /// Once the identity message (message 1) has been sent, a drop is never retried.
+    #[tokio::test]
+    async fn drop_after_the_identity_message_is_not_retried() {
+        use aws_lc_rs::encoding::AsDer;
+        let private = aws_lc_rs::rsa::PrivateDecryptingKey::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
+        let der = private.public_key().as_der().unwrap();
+        let mut reply = vec![0, 1, 0, 0];
+        reply.extend_from_slice(&(der.as_ref().len() as u16).to_be_bytes());
+        reply.extend_from_slice(der.as_ref());
+        reply.push(0);
+
+        let (listener, mut h, task) = start_tcp(config(Some("alice"), Some("pw")), required()).await;
+        let mut s = accept(&listener).await;
+        mac_until_rsa_key_request(&mut s).await;
+        s.write_all(&(reply.len() as u32).to_be_bytes()).await.unwrap();
+        s.write_all(&reply).await.unwrap();
+        read_tcp(&mut s, 4 + 650).await; // the encrypted identity message
+        drop(s);
+        let (statuses, error) = statuses_until_closed(&mut h).await;
+        assert!(!statuses.iter().any(|s| s.contains("trying again")), "{statuses:?}");
+        assert!(error.is_some());
+        no_further_connection(&listener).await;
+        task.await.unwrap();
+    }
+
+    /// Refusals are final: no retry.
+    #[tokio::test]
+    async fn policy_refusal_is_not_retried() {
+        let (listener, mut h, task) = start_tcp(config(Some("alice"), Some("pw")), required()).await;
+        let mut s = accept(&listener).await;
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        let (statuses, error) = statuses_until_closed(&mut h).await;
+        assert!(!statuses.iter().any(|s| s.contains("trying again")), "{statuses:?}");
+        assert_eq!(error.unwrap().kind, ErrorKind::Security);
+        drop(s);
+        no_further_connection(&listener).await;
+        task.await.unwrap();
+    }
+}

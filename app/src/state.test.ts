@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { blankConnection, hostLabel, passwordClearedByEdit, pinnedIdentityAfterEdit, protocolLabel } from "./state";
+import {
+  allowOlderMacAfterEdit,
+  blankConnection,
+  hostLabel,
+  passwordClearedByEdit,
+  pinnedIdentityAfterEdit,
+  protocolLabel,
+  sameService,
+} from "./state";
 import { parsePort, validateEditor } from "./views/editor-logic";
 
 describe("connections", () => {
@@ -81,5 +89,27 @@ describe("editor validation", () => {
     expect(parsePort("65535")).toBe(65535);
     expect(parsePort("65536")).toBeNull();
     expect(parsePort("abc")).toBeNull();
+  });
+});
+
+describe("sameService and allowOlderMacAfterEdit", () => {
+  const mac = { ...blankConnection("vnc"), id: "1", host: "Mac.local", ssh_tunnel: false, allow_older_mac_sign_in: true, srp_seen: true };
+
+  it("treats switching the tunnel as the same Mac", () => {
+    expect(sameService(mac, { ...mac, ssh_tunnel: true })).toBe(true);
+    expect(sameService(mac, { ...mac, ssh_tunnel: true, ssh_port: 2222 })).toBe(true);
+    expect(sameService(mac, { ...mac, host: " mac.LOCAL " })).toBe(true);
+    expect(sameService(mac, { ...mac, host: "10.0.0.7" })).toBe(false);
+    expect(sameService(mac, { ...mac, port: 5901 })).toBe(false);
+    expect(sameService(mac, { ...mac, protocol: "rdp" })).toBe(false);
+  });
+
+  it("turns the older sign-in off when the connection points at another machine", () => {
+    expect(allowOlderMacAfterEdit(mac, { ...mac, name: "Renamed" })).toBe(true);
+    expect(allowOlderMacAfterEdit(mac, { ...mac, ssh_tunnel: true })).toBe(true);
+    expect(allowOlderMacAfterEdit(mac, { ...mac, host: "10.0.0.7" })).toBe(false);
+    expect(allowOlderMacAfterEdit(mac, { ...mac, port: 5901 })).toBe(false);
+    expect(allowOlderMacAfterEdit(mac, { ...mac, allow_older_mac_sign_in: false })).toBe(false);
+    expect(allowOlderMacAfterEdit(null, mac)).toBe(true);
   });
 });

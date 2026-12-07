@@ -21,6 +21,7 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Manager as _, State};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
+use zeroize::Zeroizing;
 
 use crate::store::{Connection, Protocol, Store};
 
@@ -39,6 +40,34 @@ struct LiveSession {
     input: mpsc::UnboundedSender<SessionInput>,
     /// The connection's clipboard setting when the session started.
     share_clipboard: bool,
+    /// Keeps "local clipboard not sent" from filling the log.
+    clipboard_log: LogLimiter,
+}
+
+/// Logs the first of a repeated message, then at most once per [`LogLimiter::INTERVAL`] with the
+/// number skipped in between.
+#[derive(Debug, Default)]
+struct LogLimiter {
+    last: Option<std::time::Instant>,
+    skipped: u64,
+}
+
+impl LogLimiter {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// `Some(skipped since the last logged one)` when this occurrence should be logged.
+    fn check(&mut self, now: std::time::Instant) -> Option<u64> {
+        match self.last {
+            Some(last) if now.saturating_duration_since(last) < Self::INTERVAL => {
+                self.skipped += 1;
+                None
+            }
+            _ => {
+                self.last = Some(now);
+                Some(std::mem::take(&mut self.skipped))
+            }
+        }
+    }
 }
 
 /// Error shape the UI expects: `{ kind, detail }`, plus `identity` for kind `identity_changed`.
@@ -100,8 +129,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // ── Connections ──────────────────────────────────────────────────────────────
 
 #[tauri::command]
-fn list_connections(state: State<'_, AppState>) -> Vec<Connection> {
-    lock(&state.store).list()
+fn list_connections(state: State<'_, AppState>) -> Result<Vec<Connection>, UiError> {
+    let store = lock(&state.store);
+    // A file that could not be read is reported rather than shown as "no connections".
+    match store.unreadable_message() {
+        Some(message) => Err(UiError::other(message)),
+        None => Ok(store.list()),
+    }
 }
 
 /// What `save_connection` hands back.
@@ -117,8 +151,12 @@ struct SavedConnection {
 #[derive(Debug, PartialEq, Eq)]
 struct SaveDecision {
     pinned_identity: Option<String>,
-    /// Like the pin: what the backend learned about this machine, kept only for the same target.
+    /// What the backend learned about this machine's own sign-in: kept while the connection points
+    /// at the same service (protocol, host, port), whether or not it goes through the SSH tunnel.
     srp_seen: bool,
+    /// The "allow older Mac sign-in" opt-in, as saved: it was given for one machine, so pointing the
+    /// connection at another turns it off until the user opts in again.
+    allow_older_mac_sign_in: bool,
     /// Delete any keychain entry under this id before saving.
     clear_password: bool,
 }
@@ -129,9 +167,13 @@ fn decide_save(existing: Option<&Connection>, incoming: &Connection) -> SaveDeci
         // connection somewhere else. The pin is never taken from the caller.
         Some(existing) => {
             let same_target = existing.same_target(incoming);
+            // Switching the tunnel on or off reaches the same Mac: forgetting that it did SRP
+            // would re-open the older, unverified sign-in for it.
+            let same_service = existing.same_service(incoming);
             SaveDecision {
                 pinned_identity: if same_target { existing.pinned_identity.clone() } else { None },
-                srp_seen: same_target && existing.srp_seen,
+                srp_seen: same_service && existing.srp_seen,
+                allow_older_mac_sign_in: same_service && incoming.allow_older_mac_sign_in,
                 clear_password: !same_target || !existing.same_account(incoming),
             }
         }
@@ -140,6 +182,7 @@ fn decide_save(existing: Option<&Connection>, incoming: &Connection) -> SaveDeci
         None => SaveDecision {
             pinned_identity: None,
             srp_seen: false,
+            allow_older_mac_sign_in: incoming.allow_older_mac_sign_in,
             clear_password: !incoming.id.is_empty(),
         },
     }
@@ -172,7 +215,10 @@ fn clean_name(text: &str) -> String {
     text.chars().filter(|c| !rc_discover::is_unsafe_char(*c)).collect::<String>().trim().to_owned()
 }
 
-/// Tidy a connection from the UI. The host is kept as typed apart from surrounding space: an IP
+/// Longest host accepted: a DNS name is at most 253 bytes.
+const MAX_HOST_BYTES: usize = 253;
+
+/// Tidy and check a connection from the UI. The host is kept as typed apart from surrounding space: an IP
 /// address, a local name or a DNS name such as a Tailscale MagicDNS name all work.
 fn normalize_connection(connection: &mut Connection) -> Result<(), UiError> {
     connection.name = clean_name(&connection.name);
@@ -182,13 +228,28 @@ fn normalize_connection(connection: &mut Connection) -> Result<(), UiError> {
     if connection.host.is_empty() {
         return Err(UiError::other("A host name or IP address is required."));
     }
+    if connection.host.len() > MAX_HOST_BYTES {
+        return Err(UiError::other("The host name is too long."));
+    }
+    if connection.host.chars().any(|c| c.is_whitespace() || c == '/' || rc_discover::is_unsafe_char(c)) {
+        return Err(UiError::other(
+            "The host can't contain spaces, slashes or hidden characters. Enter just a host name or IP address.",
+        ));
+    }
+    if connection.port == 0 {
+        return Err(UiError::other("The port must be between 1 and 65535."));
+    }
+    if connection.ssh_tunnel && connection.ssh_port == 0 {
+        return Err(UiError::other("The SSH port must be between 1 and 65535."));
+    }
     if connection.name.is_empty() {
         connection.name = connection.host.clone();
     }
     Ok(())
 }
 
-#[tauri::command]
+// Keychain and file syncs: off the main thread.
+#[tauri::command(async)]
 fn save_connection(state: State<'_, AppState>, mut connection: Connection) -> Result<SavedConnection, UiError> {
     normalize_connection(&mut connection)?;
     let mut store = lock(&state.store);
@@ -199,6 +260,7 @@ fn save_connection(state: State<'_, AppState>, mut connection: Connection) -> Re
     }
     connection.pinned_identity = decision.pinned_identity;
     connection.srp_seen = decision.srp_seen;
+    connection.allow_older_mac_sign_in = decision.allow_older_mac_sign_in;
     // Delete before saving, and refuse to save the new target while the old password is still
     // there. (`connect` also refuses a password bound to another target.)
     let deleted = decision.clear_password
@@ -214,7 +276,8 @@ fn save_connection(state: State<'_, AppState>, mut connection: Connection) -> Re
     })
 }
 
-#[tauri::command]
+// Keychain and file syncs: off the main thread.
+#[tauri::command(async)]
 fn delete_connection(state: State<'_, AppState>, id: String) -> Result<(), UiError> {
     // A password left behind is harmless: it is bound to this connection's target, and a new
     // connection never reuses the id without clearing it first.
@@ -224,12 +287,14 @@ fn delete_connection(state: State<'_, AppState>, id: String) -> Result<(), UiErr
     lock(&state.store).remove(&id).map_err(UiError::other)
 }
 
-#[tauri::command]
+// Keychain and file syncs: off the main thread.
+#[tauri::command(async)]
 fn has_saved_password(id: String) -> Result<bool, UiError> {
     secrets::exists(&id).map_err(UiError::other)
 }
 
-#[tauri::command]
+// Keychain and file syncs: off the main thread.
+#[tauri::command(async)]
 fn forget_password(id: String) -> Result<(), UiError> {
     secrets::delete(&id).map(|_| ()).map_err(UiError::other)
 }
@@ -239,7 +304,8 @@ fn forget_password(id: String) -> Result<(), UiError> {
 #[derive(Deserialize)]
 struct ConnectArgs {
     id: String,
-    password: Option<String>,
+    #[serde(default, deserialize_with = "secret_string")]
+    password: Option<Zeroizing<String>>,
     save_password: bool,
     width: u16,
     height: u16,
@@ -249,6 +315,11 @@ struct ConnectArgs {
     /// identity is accepted.
     #[serde(default)]
     new_identity: Option<String>,
+}
+
+/// A password from the UI, held so it is wiped when dropped.
+fn secret_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(|p| p.map(Zeroizing::new))
 }
 
 /// The pin to check this connect against: the reviewed new identity when trusting one (which
@@ -280,10 +351,10 @@ impl std::fmt::Debug for ConnectArgs {
 /// The password to sign in with. Trusting a new identity always needs a typed password: the saved
 /// one is never sent to a machine whose identity has just changed.
 fn choose_password(
-    typed: Option<String>,
+    typed: Option<Zeroizing<String>>,
     trust_new_identity: bool,
-    saved: impl FnOnce() -> Result<Option<String>, UiError>,
-) -> Result<String, UiError> {
+    saved: impl FnOnce() -> Result<Option<Zeroizing<String>>, UiError>,
+) -> Result<Zeroizing<String>, UiError> {
     if let Some(password) = typed.filter(|p| !p.is_empty()) {
         return Ok(password);
     }
@@ -299,10 +370,14 @@ fn choose_password(
 /// The saved password for `connection`, only if it was saved for this very machine and account.
 /// Anything else asks for the password: a keychain error, or a password bound to another target
 /// (removed on the spot).
-fn saved_password(connection: &Connection) -> Result<Option<String>, UiError> {
+fn saved_password(connection: &Connection) -> Result<Option<Zeroizing<String>>, UiError> {
     match secrets::get(&connection.id, &secrets::Binding::of(connection)) {
         Ok(secrets::Saved::Found(password)) => Ok(Some(password)),
         Ok(secrets::Saved::Missing) => Ok(None),
+        Ok(secrets::Saved::Unrecognized) => Err(UiError::new(
+            "password_required",
+            "The saved password is in a form this version of the app doesn't recognize, so it was not used. Enter the password.",
+        )),
         Ok(secrets::Saved::WrongTarget) => {
             warn!(id = %connection.id, "saved password belongs to another address or account; removing it");
             if let Err(error) = secrets::delete(&connection.id) {
@@ -323,11 +398,12 @@ fn saved_password(connection: &Connection) -> Result<Option<String>, UiError> {
     }
 }
 
-#[tauri::command]
+// Keychain and file syncs: off the main thread.
+#[tauri::command(async)]
 fn connect(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    args: ConnectArgs,
+    mut args: ConnectArgs,
     events: Channel<InvokeResponseBody>,
 ) -> Result<String, UiError> {
     let connection = lock(&state.store)
@@ -335,9 +411,10 @@ fn connect(
         .ok_or_else(|| UiError::other("This connection no longer exists."))?;
 
     let pinned = pin_for_connect(&args, connection.pinned_identity.as_deref())?;
-    let typed_password = args.password.clone().filter(|p| !p.is_empty());
-    let password =
-        choose_password(typed_password.clone(), args.trust_new_identity, || saved_password(&connection))?;
+    let typed_password = args.password.take().filter(|p| !p.is_empty());
+    // Only a password the user just typed needs saving, and only once it has worked.
+    let password_to_save = typed_password.as_ref().filter(|_| args.save_password).cloned();
+    let password = choose_password(typed_password, args.trust_new_identity, || saved_password(&connection))?;
 
     let session_id = uuid::Uuid::new_v4().to_string();
     info!(
@@ -359,6 +436,7 @@ fn connect(
         LiveSession {
             input: handle.input.clone(),
             share_clipboard: connection.share_clipboard,
+            clipboard_log: LogLimiter::default(),
         },
     );
 
@@ -369,7 +447,7 @@ fn connect(
                 port: connection.port,
                 resolved: None,
                 username: connection.username.clone(),
-                password: password.clone().into(),
+                password,
                 domain: Some(connection.domain.clone()).filter(|d| !d.is_empty()),
                 width: args.width.clamp(640, 8192),
                 height: args.height.clamp(480, 8192),
@@ -381,7 +459,7 @@ fn connect(
             tauri::async_runtime::spawn(run_rdp(config, io));
         }
         Protocol::Vnc => {
-            tauri::async_runtime::spawn(run_vnc(connection.clone(), password.clone(), pinned, io));
+            tauri::async_runtime::spawn(run_vnc(connection.clone(), password, pinned, io));
         }
     }
 
@@ -393,9 +471,9 @@ fn connect(
         target: connection,
         seen_identity: None,
         srp_verified: false,
-        // Only a password the user just typed needs saving, and only once it has worked.
-        password_to_save: typed_password.filter(|_| args.save_password),
+        password_to_save,
         channel: events,
+        clipboard_log: LogLimiter::default(),
     };
     tauri::async_runtime::spawn(pump.run(handle));
 
@@ -462,10 +540,12 @@ fn tunnel_security(pinned: Option<&str>) -> SessionEvent {
 }
 
 /// VNC, through an SSH tunnel to the Mac unless the connection opts out.
-async fn run_vnc(connection: Connection, password: String, pinned: Option<String>, io: SessionIo) {
+async fn run_vnc(connection: Connection, password: Zeroizing<String>, pinned: Option<String>, io: SessionIo) {
+    // The tunnel needs its own copy only when there is a tunnel.
+    let tunnel_password = connection.ssh_tunnel.then(|| password.clone());
     let config = rc_vnc::VncConfig {
         username: Some(connection.username.clone()).filter(|u| !u.is_empty()),
-        password: Some(password.clone().into()),
+        password: Some(password),
         shared: true,
         view_only: false,
     };
@@ -511,7 +591,7 @@ async fn run_vnc(connection: Connection, password: String, pinned: Option<String
         ssh_port: connection.ssh_port,
         resolved: route,
         username: connection.username.clone(),
-        password: password.into(),
+        password: tunnel_password.unwrap_or_default(),
         target_host: "127.0.0.1".to_owned(),
         target_port: connection.port,
         pinned_host_key_sha256: pinned.clone(),
@@ -578,16 +658,32 @@ fn needs_tailscale_status(host: &str) -> bool {
     }
 }
 
+/// The Tailscale addresses the local client lists for one device.
+fn device_addresses(device: &rc_discover::tailscale::Device) -> Vec<IpAddr> {
+    [device.ipv4.as_deref(), device.ipv6.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.trim().parse().ok())
+        .filter(|ip| rc_discover::tailscale::is_tailscale_ip(*ip))
+        .collect()
+}
+
+/// The devices the local client lists in my tailnet, this computer excluded.
+fn tailnet_peers(
+    status: &rc_discover::tailscale::TailscaleStatus,
+) -> impl Iterator<Item = &rc_discover::tailscale::Device> {
+    status.devices.iter().filter(|d| !d.is_self)
+}
+
 /// The addresses of the devices the local client lists in my tailnet, this computer excluded.
 fn tailnet_peer_addresses(status: &rc_discover::tailscale::TailscaleStatus) -> Vec<IpAddr> {
-    status
-        .devices
-        .iter()
-        .filter(|d| !d.is_self)
-        .flat_map(|d| [d.ipv4.as_deref(), d.ipv6.as_deref()])
-        .flatten()
-        .filter_map(|a| a.parse().ok())
-        .collect()
+    tailnet_peers(status).flat_map(device_addresses).collect()
+}
+
+/// A MagicDNS name compared without case or a trailing dot.
+fn dns_key(name: &str) -> String {
+    let name = name.trim();
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
 }
 
 /// Where to connect for `host`: `None` for a host not reached through Tailscale (it is resolved as
@@ -635,6 +731,32 @@ where
         }
         return Ok(Some(vec![SocketAddr::new(ip, port)]));
     }
+    // A device the local client lists under this MagicDNS name: connect to its own addresses, with
+    // no DNS at all. The system resolver may not be using MagicDNS, and another DNS server could
+    // answer with a different device's address.
+    let key = dns_key(host);
+    let named: Vec<_> =
+        tailnet_peers(status).filter(|d| d.dns_name.as_deref().is_some_and(|n| dns_key(n) == key)).collect();
+    match named.as_slice() {
+        [device] => {
+            let addrs: Vec<SocketAddr> = device_addresses(device).into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+            if addrs.is_empty() {
+                return Err(SessionError::new(
+                    ErrorKind::NotTailscale,
+                    format!("Tailscale on this computer lists {host}, but with no Tailscale address to connect to."),
+                ));
+            }
+            info!(host, addresses = ?addrs, "Tailscale host found in my tailnet; using its addresses");
+            return Ok(Some(addrs));
+        }
+        [] => {}
+        _ => {
+            return Err(SessionError::new(
+                ErrorKind::NotTailscale,
+                format!("Tailscale on this computer lists more than one device named {host}, so the connection was stopped."),
+            ));
+        }
+    }
     let addrs = resolve(host.to_owned(), port)
         .await
         .map_err(|e| SessionError::new(ErrorKind::Unreachable, format!("cannot resolve {host}: {e}")))?;
@@ -653,6 +775,20 @@ where
     }
     if let Some(stranger) = addrs.iter().find(|a| !peers.contains(&a.ip())) {
         return Err(not_a_peer(stranger.ip()));
+    }
+    // Every address must belong to one and the same device.
+    let one_device = tailnet_peers(status).any(|d| {
+        let own = device_addresses(d);
+        addrs.iter().all(|a| own.contains(&a.ip()))
+    });
+    if !one_device {
+        return Err(SessionError::new(
+            ErrorKind::NotTailscale,
+            format!(
+                "{host} resolved to addresses of different devices in your tailnet. The connection was stopped so it \
+                 can't reach a different machine."
+            ),
+        ));
     }
     info!(host, addresses = ?addrs, "Tailscale host resolved to my tailnet's addresses");
     Ok(Some(addrs))
@@ -685,8 +821,10 @@ struct Pump {
     seen_identity: Option<String>,
     /// The Mac signed in with SRP (verified) in this session; remembered once the sign-in succeeds.
     srp_verified: bool,
-    password_to_save: Option<String>,
+    password_to_save: Option<Zeroizing<String>>,
     channel: Channel<InvokeResponseBody>,
+    /// Keeps "remote clipboard ignored" from filling the log.
+    clipboard_log: LogLimiter,
 }
 
 /// The pin to store once the sign-in succeeded, if any. `current` is the stored connection now.
@@ -713,7 +851,7 @@ fn pin_after_sign_in(
 
 /// Whether to remember that this Mac does SRP: it just did, and the connection still points at it.
 fn srp_seen_after_sign_in(current: Option<&Connection>, target: &Connection, srp_verified: bool) -> bool {
-    srp_verified && current.is_some_and(|c| c.same_target(target) && !c.srp_seen)
+    srp_verified && current.is_some_and(|c| c.same_service(target) && !c.srp_seen)
 }
 
 /// A session that is trusting a new identity checks it against the identity the user just
@@ -771,11 +909,15 @@ impl Pump {
                     break;
                 }
                 SessionEvent::Clipboard(text) if !self.share_clipboard => {
-                    debug!(bytes = text.len(), "clipboard sharing is off; remote clipboard ignored");
+                    if let Some(skipped) = self.clipboard_log.check(std::time::Instant::now()) {
+                        debug!(bytes = text.len(), skipped, "clipboard sharing is off; remote clipboard ignored");
+                    }
                     true
                 }
                 SessionEvent::Clipboard(text) if text.len() > MAX_CLIPBOARD_BYTES => {
-                    warn!(bytes = text.len(), limit = MAX_CLIPBOARD_BYTES, "remote clipboard text too large; ignored");
+                    if let Some(skipped) = self.clipboard_log.check(std::time::Instant::now()) {
+                        warn!(bytes = text.len(), limit = MAX_CLIPBOARD_BYTES, skipped, "remote clipboard text too large; ignored");
+                    }
                     true
                 }
                 other => {
@@ -914,17 +1056,21 @@ fn to_json(event: SessionEvent) -> Option<serde_json::Value> {
 
 #[tauri::command]
 fn send_input(state: State<'_, AppState>, session_id: String, input: SessionInput) {
-    let sessions = lock(&state.sessions);
-    let Some(session) = sessions.get(&session_id) else {
+    let mut sessions = lock(&state.sessions);
+    let Some(session) = sessions.get_mut(&session_id) else {
         return;
     };
     if let SessionInput::Clipboard { text } = &input {
         if !session.share_clipboard {
-            debug!(bytes = text.len(), "clipboard sharing is off; local clipboard not sent");
+            if let Some(skipped) = session.clipboard_log.check(std::time::Instant::now()) {
+                debug!(bytes = text.len(), skipped, "clipboard sharing is off; local clipboard not sent");
+            }
             return;
         }
         if text.len() > MAX_CLIPBOARD_BYTES {
-            warn!(bytes = text.len(), limit = MAX_CLIPBOARD_BYTES, "local clipboard text too large; not sent");
+            if let Some(skipped) = session.clipboard_log.check(std::time::Instant::now()) {
+                warn!(bytes = text.len(), limit = MAX_CLIPBOARD_BYTES, skipped, "local clipboard text too large; not sent");
+            }
             return;
         }
     }
@@ -1073,23 +1219,18 @@ where
     *running = Some(discover::RunningScan { id: id.clone(), cancel: cancel.clone() });
     drop(running);
 
-    let (tx, mut rx) = mpsc::channel(256);
-    tauri::async_runtime::spawn(scan(cancel.clone(), tx));
+    let (tx, rx) = mpsc::channel(256);
+    let task = tauri::async_runtime::spawn(scan(cancel.clone(), tx));
     let scan_id = id.clone();
     tauri::async_runtime::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            let json = match serde_json::to_string(&event) {
-                Ok(json) => json,
-                Err(e) => {
-                    error!(error = %e, "cannot encode a scan event");
-                    continue;
-                }
-            };
-            if events.send(InvokeResponseBody::Json(json)).is_err() {
-                // The window went away: no one is watching, so stop.
-                cancel.cancel();
+        let send = |event: &rc_discover::ScanEvent| match serde_json::to_string(event) {
+            Ok(json) => events.send(InvokeResponseBody::Json(json)).is_ok(),
+            Err(e) => {
+                error!(error = %e, "cannot encode a scan event");
+                true
             }
-        }
+        };
+        forward_scan(task, rx, send, &cancel).await;
         let state = app.state::<AppState>();
         let mut running = lock(&state.scan);
         if running.as_ref().is_some_and(|s| s.id == scan_id) {
@@ -1097,6 +1238,64 @@ where
         }
     });
     Ok(id)
+}
+
+/// Pass a scan's events to `send` until the scan task ends, however it ends. A scan that panics
+/// may leave a sender alive (its progress reporter), so the end of the task is what counts, not the
+/// channel closing; the UI then still gets a final "finished" (as cancelled) and the caller clears
+/// the one-scan-at-a-time guard. `send` returning false (the window went away) cancels the scan.
+async fn forward_scan<T, E: std::fmt::Display>(
+    task: impl std::future::Future<Output = Result<T, E>>,
+    mut rx: mpsc::Receiver<rc_discover::ScanEvent>,
+    send: impl FnMut(&rc_discover::ScanEvent) -> bool,
+    cancel: &rc_discover::CancelToken,
+) {
+    use rc_discover::ScanEvent;
+    struct Forwarder<'a, S> {
+        send: S,
+        cancel: &'a rc_discover::CancelToken,
+        finished: bool,
+        progress: (usize, usize, usize),
+    }
+    impl<S: FnMut(&ScanEvent) -> bool> Forwarder<'_, S> {
+        fn forward(&mut self, event: ScanEvent) {
+            match &event {
+                ScanEvent::Progress { done, total, found } => self.progress = (*done, *total, *found),
+                ScanEvent::Finished { .. } => self.finished = true,
+                ScanEvent::Host { .. } => {}
+            }
+            if !(self.send)(&event) {
+                // The window went away: no one is watching, so stop.
+                self.cancel.cancel();
+            }
+        }
+    }
+    let mut forwarder = Forwarder { send, cancel, finished: false, progress: (0, 0, 0) };
+    tokio::pin!(task);
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            event = rx.recv() => match event {
+                Some(event) => forwarder.forward(event),
+                // Every sender is gone: the task is ending.
+                None => break (&mut task).await,
+            },
+            outcome = &mut task => break outcome,
+        }
+    };
+    // What the scan sent before it ended, then close the channel (that stops a leftover reporter).
+    while let Ok(event) = rx.try_recv() {
+        forwarder.forward(event);
+    }
+    drop(rx);
+    if let Err(error) = outcome {
+        error!(%error, "the scan stopped unexpectedly");
+    }
+    if !forwarder.finished {
+        warn!("the scan ended without finishing; telling the window it stopped");
+        let (done, total, found) = forwarder.progress;
+        forwarder.forward(ScanEvent::Finished { cancelled: true, too_many: false, done, total, found });
+    }
 }
 
 #[tauri::command]
@@ -1147,7 +1346,17 @@ fn reveal_log(state: State<'_, AppState>) -> Result<(), UiError> {
     tauri_plugin_opener::reveal_item_in_dir(&state.log_path).map_err(|e| UiError::other(e.to_string()))
 }
 
+/// Log panics (with a backtrace) before the default handling, so a crash report has them.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        error!(panic = %info, backtrace = %std::backtrace::Backtrace::force_capture(), "panic");
+        previous(info);
+    }));
+}
+
 pub fn run() {
+    install_panic_hook();
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
@@ -1386,10 +1595,75 @@ mod tests {
         assert!(error.detail.contains("2001:db8::5"));
     }
 
+    /// `status` plus one peer device with a MagicDNS name and both addresses.
+    fn with_named_device(
+        mut status: rc_discover::tailscale::TailscaleStatus,
+        dns_name: Option<&str>,
+        ipv4: &str,
+        ipv6: Option<&str>,
+    ) -> rc_discover::tailscale::TailscaleStatus {
+        let mut device = status.devices[0].clone();
+        device.id = format!("n{}", status.devices.len());
+        device.name = format!("device-{}", status.devices.len());
+        device.dns_name = dns_name.map(str::to_owned);
+        device.ipv4 = Some(ipv4.to_owned());
+        device.ipv6 = ipv6.map(str::to_owned);
+        device.is_self = false;
+        status.devices.push(device);
+        status
+    }
+
+    #[test]
+    fn a_magicdns_name_of_my_device_uses_its_addresses_without_dns() {
+        let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let net = with_named_device(
+            tailnet(Some("example.ts.net"), &["100.64.0.3"]),
+            Some("studio-mac.example.ts.net"),
+            "100.64.0.2",
+            Some("fd7a:115c:a1e0::2"),
+        );
+        for host in ["studio-mac.example.ts.net", "Studio-Mac.Example.TS.net.", " studio-mac.example.ts.net "] {
+            // DNS would point at another device: it is never asked.
+            let route = block_on(check_tailscale_route(host, 22, &net, fake_resolver(&["100.64.0.3"], &lookups))).unwrap();
+            assert_eq!(
+                route,
+                Some(vec!["100.64.0.2:22".parse().unwrap(), "[fd7a:115c:a1e0::2]:22".parse().unwrap()]),
+                "{host}"
+            );
+        }
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0, "no DNS for a listed device");
+        // This computer's own name is not a peer: resolved, and its address refused.
+        let mut me = tailnet(Some("example.ts.net"), &["100.64.0.3"]);
+        me.devices[0].dns_name = Some("this-pc.example.ts.net".into());
+        let error = block_on(check_tailscale_route("this-pc.example.ts.net", 22, &me, fake_resolver(&["100.64.0.1"], &lookups)))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotTailscale);
+    }
+
+    #[test]
+    fn a_resolved_magicdns_name_must_point_at_one_device() {
+        let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // No device lists the name: DNS answers with two different devices' addresses.
+        let net = tailnet(None, &["100.64.0.2", "100.64.0.3"]);
+        let error = block_on(check_tailscale_route(
+            "studio-mac.example.ts.net",
+            22,
+            &net,
+            fake_resolver(&["100.64.0.2", "100.64.0.3"], &lookups),
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotTailscale);
+        assert!(error.detail.contains("different devices"), "{}", error.detail);
+        // One device's address is fine.
+        let route = block_on(check_tailscale_route("studio-mac.example.ts.net", 22, &net, fake_resolver(&["100.64.0.3"], &lookups)))
+            .unwrap();
+        assert_eq!(route, Some(vec!["100.64.0.3:22".parse().unwrap()]));
+    }
+
     #[test]
     fn a_magicdns_name_resolving_inside_tailscale_connects_to_those_addresses() {
         let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let net = tailnet(None, &["100.64.0.2", "fd7a:115c:a1e0::2"]);
+        let net = with_named_device(tailnet(None, &[]), None, "100.64.0.2", Some("fd7a:115c:a1e0::2"));
         let route = block_on(check_tailscale_route(
             "studio-mac.example.ts.net",
             22,
@@ -1552,7 +1826,12 @@ mod tests {
         let decision = decide_save(Some(&existing), &incoming);
         assert_eq!(
             decision,
-            SaveDecision { pinned_identity: existing.pinned_identity.clone(), srp_seen: false, clear_password: false }
+            SaveDecision {
+                pinned_identity: existing.pinned_identity.clone(),
+                srp_seen: false,
+                allow_older_mac_sign_in: false,
+                clear_password: false
+            }
         );
         // What the backend learned about the Mac stays too, whatever the caller sends.
         let mac = Connection { protocol: Protocol::Vnc, ssh_tunnel: false, srp_seen: true, ..existing.clone() };
@@ -1572,10 +1851,156 @@ mod tests {
             Connection { ssh_port: 2222, ..existing.clone() },
         ] {
             let decision = decide_save(Some(&existing), &incoming);
-            assert_eq!(decision, SaveDecision { pinned_identity: None, srp_seen: false, clear_password: true }, "{incoming:?}");
-            let seen = Connection { srp_seen: true, ..existing.clone() };
-            assert!(!decide_save(Some(&seen), &incoming).srp_seen, "retargeting forgets SRP: {incoming:?}");
+            assert_eq!(
+                decision,
+                SaveDecision { pinned_identity: None, srp_seen: false, allow_older_mac_sign_in: false, clear_password: true },
+                "{incoming:?}"
+            );
         }
+        // Another machine or service: what was learned about the old Mac goes, and so does the
+        // opt-in to the older sign-in.
+        let mac = Connection { protocol: Protocol::Vnc, ssh_tunnel: false, port: 5900, srp_seen: true, allow_older_mac_sign_in: true, ..existing.clone() };
+        for incoming in [
+            Connection { host: "10.0.0.6".into(), ..mac.clone() },
+            Connection { host: "10.0.0.6".into(), ssh_tunnel: true, ..mac.clone() },
+            Connection { port: 5901, ..mac.clone() },
+            Connection { protocol: Protocol::Rdp, ..mac.clone() },
+        ] {
+            let decision = decide_save(Some(&mac), &incoming);
+            assert!(!decision.srp_seen, "retargeting forgets SRP: {incoming:?}");
+            assert!(!decision.allow_older_mac_sign_in, "retargeting asks for the opt-in again: {incoming:?}");
+        }
+    }
+
+    #[test]
+    fn switching_the_tunnel_keeps_what_was_learned_about_the_mac() {
+        // A Mac that did SRP, with the older sign-in allowed: switching the tunnel off and on (the
+        // session's "Connect without SSH" / "Use SSH tunnel", or the editor) must not re-open the
+        // unverified sign-in for it.
+        let direct = Connection {
+            protocol: Protocol::Vnc,
+            port: 5900,
+            ssh_tunnel: false,
+            srp_seen: true,
+            allow_older_mac_sign_in: true,
+            ..conn("m")
+        };
+        for incoming in [
+            Connection { ssh_tunnel: true, ..direct.clone() },
+            Connection { ssh_tunnel: true, ssh_port: 2222, ..direct.clone() },
+            Connection { host: "10.0.0.5".into(), srp_seen: false, ..direct.clone() },
+        ] {
+            let decision = decide_save(Some(&direct), &incoming);
+            assert!(decision.srp_seen, "{incoming:?}");
+            assert!(decision.allow_older_mac_sign_in, "{incoming:?}");
+        }
+        let tunnelled = Connection { ssh_tunnel: true, ..direct.clone() };
+        let back = Connection { ssh_tunnel: false, ..tunnelled.clone() };
+        let decision = decide_save(Some(&tunnelled), &back);
+        assert!(decision.srp_seen);
+        assert!(decision.clear_password, "the password still follows the exact target");
+        let saved = Connection { srp_seen: decision.srp_seen, allow_older_mac_sign_in: decision.allow_older_mac_sign_in, ..back };
+        assert!(!allow_unverified_sign_in(&saved, true), "still no fallback for this Mac");
+        // SRP seen in a session is remembered even if the tunnel was switched meanwhile.
+        assert!(srp_seen_after_sign_in(Some(&Connection { srp_seen: false, ..tunnelled }), &Connection { srp_seen: false, ..direct }, true));
+    }
+
+    #[test]
+    fn hosts_and_ports_are_checked() {
+        for bad in [
+            "10.0.0.5 10.0.0.6",
+            "pc\tname",
+            "pc\u{202E}lacol",
+            "pc\u{200B}.local",
+            "pc.local/admin",
+            "http://pc.local",
+            "pc\u{7}",
+        ] {
+            let mut c = Connection { host: bad.into(), ..conn("") };
+            assert!(normalize_connection(&mut c).is_err(), "{bad:?}");
+        }
+        let mut long = Connection { host: "a".repeat(254), ..conn("") };
+        assert!(normalize_connection(&mut long).is_err());
+        let mut longest = Connection { host: "a".repeat(253), ..conn("") };
+        assert!(normalize_connection(&mut longest).is_ok());
+        for ok in ["10.0.0.5", "[fd7a:115c:a1e0::2]", "studio-mac.example.ts.net", "pc-01.local", " 10.0.0.9 "] {
+            let mut c = Connection { host: ok.into(), ..conn("") };
+            assert!(normalize_connection(&mut c).is_ok(), "{ok:?}");
+        }
+        assert!(normalize_connection(&mut Connection { port: 0, ..conn("") }).is_err());
+        assert!(normalize_connection(&mut Connection { ssh_port: 0, ..conn("") }).is_err());
+        // The SSH port is not used without the tunnel.
+        assert!(normalize_connection(&mut Connection { ssh_tunnel: false, ssh_port: 0, ..conn("") }).is_ok());
+    }
+
+    #[test]
+    fn repeated_log_lines_are_limited() {
+        let start = std::time::Instant::now();
+        let mut limiter = LogLimiter::default();
+        assert_eq!(limiter.check(start), Some(0), "the first is logged");
+        for _ in 0..5 {
+            assert_eq!(limiter.check(start + std::time::Duration::from_secs(1)), None);
+        }
+        assert_eq!(limiter.check(start + std::time::Duration::from_secs(10)), Some(5), "then with the count skipped");
+        assert_eq!(limiter.check(start + std::time::Duration::from_secs(11)), None);
+        assert_eq!(limiter.check(start + std::time::Duration::from_secs(25)), Some(1));
+    }
+
+    fn progress(done: usize) -> rc_discover::ScanEvent {
+        rc_discover::ScanEvent::Progress { done, total: 10, found: 1 }
+    }
+
+    #[test]
+    fn a_scan_that_panics_still_finishes_for_the_window() {
+        let sent = block_on(async {
+            let (tx, rx) = mpsc::channel(16);
+            // Like rc-discover's progress reporter: a sender that outlives the scan.
+            let keep_alive = tx.clone();
+            let reporter = tokio::spawn(async move {
+                let _tx = keep_alive;
+                std::future::pending::<()>().await;
+            });
+            let task = tokio::spawn(async move {
+                tx.send(progress(3)).await.unwrap();
+                panic!("scan bug");
+            });
+            let mut sent = Vec::new();
+            let cancel = rc_discover::CancelToken::default();
+            forward_scan(task, rx, |e: &rc_discover::ScanEvent| {
+                sent.push(e.clone());
+                true
+            }, &cancel)
+            .await;
+            reporter.abort();
+            sent
+        });
+        assert_eq!(
+            sent,
+            vec![progress(3), rc_discover::ScanEvent::Finished { cancelled: true, too_many: false, done: 3, total: 10, found: 1 }]
+        );
+    }
+
+    #[test]
+    fn a_scan_that_finishes_is_passed_on_as_is() {
+        let finished = rc_discover::ScanEvent::Finished { cancelled: false, too_many: false, done: 10, total: 10, found: 1 };
+        let expected = finished.clone();
+        let (sent, cancelled) = block_on(async move {
+            let (tx, rx) = mpsc::channel(16);
+            let task = tokio::spawn(async move {
+                tx.send(progress(10)).await.unwrap();
+                tx.send(finished).await.unwrap();
+            });
+            let mut sent = Vec::new();
+            let cancel = rc_discover::CancelToken::default();
+            forward_scan(task, rx, |e: &rc_discover::ScanEvent| {
+                sent.push(e.clone());
+                false
+            }, &cancel)
+            .await;
+            (sent, cancel.is_cancelled())
+        });
+        assert_eq!(sent, vec![progress(10), expected]);
+        assert!(cancelled, "a window that went away cancels the scan");
     }
 
     #[test]
@@ -1595,10 +2020,16 @@ mod tests {
     fn the_callers_pin_is_never_kept() {
         // A brand-new connection.
         let incoming = Connection { id: String::new(), ..conn("") };
-        assert_eq!(decide_save(None, &incoming), SaveDecision { pinned_identity: None, srp_seen: false, clear_password: false });
+        assert_eq!(
+            decide_save(None, &incoming),
+            SaveDecision { pinned_identity: None, srp_seen: false, allow_older_mac_sign_in: false, clear_password: false }
+        );
         // An id that does not exist: no pin from the caller, and no stale password under that id.
         let unknown = conn("not-saved");
-        assert_eq!(decide_save(None, &unknown), SaveDecision { pinned_identity: None, srp_seen: false, clear_password: true });
+        assert_eq!(
+            decide_save(None, &unknown),
+            SaveDecision { pinned_identity: None, srp_seen: false, allow_older_mac_sign_in: false, clear_password: true }
+        );
         // An existing connection: the stored pin wins over whatever the caller sent.
         let existing = Connection { pinned_identity: None, ..conn("a") };
         let incoming = Connection { pinned_identity: Some("bb".repeat(32)), ..existing.clone() };
@@ -1607,13 +2038,14 @@ mod tests {
 
     #[test]
     fn trusting_a_new_identity_needs_a_typed_password() {
-        let saved = || Ok(Some("saved".to_owned()));
-        assert_eq!(choose_password(None, false, saved).unwrap(), "saved");
-        assert_eq!(choose_password(Some("typed".into()), false, saved).unwrap(), "typed");
-        assert_eq!(choose_password(Some("typed".into()), true, saved).unwrap(), "typed");
+        let z = |s: &str| Zeroizing::new(s.to_owned());
+        let saved = || Ok(Some(Zeroizing::new("saved".to_owned())));
+        assert_eq!(choose_password(None, false, saved).unwrap().as_str(), "saved");
+        assert_eq!(choose_password(Some(z("typed")), false, saved).unwrap().as_str(), "typed");
+        assert_eq!(choose_password(Some(z("typed")), true, saved).unwrap().as_str(), "typed");
         let error = choose_password(None, true, || panic!("the keychain must not be read")).unwrap_err();
         assert_eq!(error.kind, "password_required");
-        let error = choose_password(Some(String::new()), true, || panic!("the keychain must not be read")).unwrap_err();
+        let error = choose_password(Some(z("")), true, || panic!("the keychain must not be read")).unwrap_err();
         assert_eq!(error.kind, "password_required");
         assert_eq!(choose_password(None, false, || Ok(None)).unwrap_err().kind, "password_required");
         // A keychain problem (or a password for another target) is never "carry on without one".
@@ -1720,7 +2152,7 @@ mod tests {
     fn trusting_a_new_identity_needs_the_reviewed_fingerprint() {
         let args = |trust: bool, new_identity: Option<String>| ConnectArgs {
             id: "a".into(),
-            password: Some("pw".into()),
+            password: Some(Zeroizing::new("pw".to_owned())),
             save_password: false,
             width: 800,
             height: 600,

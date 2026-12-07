@@ -2,7 +2,9 @@
 # version tag, because macOS runner minutes are billed at 10x on private repositories.
 #
 # Build jobs only read the repo and upload their installers as workflow artifacts. The publish
-# job is the only one that can write: it checksums the installers and creates the release.
+# job is the only one that can write: it checksums the installers, attests their build
+# provenance (verify with `gh attestation verify <file> --repo <owner>/<repo>`) and creates the
+# release. It runs only for main or a version tag.
 name: Release
 on:
   workflow_dispatch:
@@ -124,9 +126,15 @@ jobs:
 
   publish:
     needs: build
+    # A manual run from another branch still builds (artifacts only), but only main or a version
+    # tag publishes a release.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # Build provenance: a signed attestation of which workflow run built each file.
+      id-token: write
+      attestations: write
     steps:
       - name: Download installers
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -141,6 +149,10 @@ jobs:
           sha256sum -- * > ../SHA256SUMS.txt
           mv ../SHA256SUMS.txt .
           cat SHA256SUMS.txt
+      - name: Build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
       - name: Create pre-release
         working-directory: out
         env:

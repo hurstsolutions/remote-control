@@ -793,6 +793,9 @@ struct AppleOpts {
     expect_srp: bool,
     /// Send a wrong SRP proof M2 (an impostor that got the password check past somehow).
     bad_m2: bool,
+    /// Close the first connection right after the client's type 33 RSA key request (as a Mac
+    /// was seen to do once); the client should retry, and the second connection is served.
+    drop_first_after_rsa_request: bool,
 }
 
 /// RFC 5054 Appendix A, 4096-bit group (generator 5).
@@ -1151,6 +1154,15 @@ async fn run_apple(enc: Enc, opts: AppleOpts, input: Vec<SessionInput>) -> Apple
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
+        if opts.drop_first_after_rsa_request {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"RFB 003.889\n").await.unwrap();
+            assert_eq!(skip(&mut s, 12).await.unwrap(), b"RFB 003.889\n");
+            s.write_all(&[4, 30, 33, 36, 35]).await.unwrap();
+            assert_eq!(skip(&mut s, 1).await.unwrap(), [33]);
+            assert_eq!(skip(&mut s, 14).await.unwrap(), [0, 0, 0, 10, 1, 0, b'R', b'S', b'A', b'1', 0, 0, 0, 0]);
+            drop(s);
+        }
         let (s, _) = listener.accept().await.unwrap();
         serve_apple(s, enc, "mockuser", "p@ss wörd", opts).await
     });
@@ -1475,6 +1487,17 @@ async fn apple_srp_session_is_encrypted_and_verified() {
     assert_eq!(run.security, [VncSecurity::EncryptedVerified], "{:?}", run.statuses);
     assert!(run.statuses.iter().any(|s| s.contains("SRP")), "{:?}", run.statuses);
     assert!(run.received.contains(&vec![4, 1, 0, 0, 0, 0, 0, 0x61]));
+}
+
+/// Audit round 4: the Mac closed the connection right after "asking for the Mac's RSA public
+/// key"; nothing derived from the credentials had been sent, so the client retries once.
+#[tokio::test]
+async fn apple_srp_retries_once_after_a_drop_at_the_rsa_key_request() {
+    let opts = AppleOpts { offer_srp: true, expect_srp: true, drop_first_after_rsa_request: true, ..Default::default() };
+    let run = run_apple(Enc::Zrle, opts, Vec::new()).await;
+    assert_picture(&run.fb);
+    assert_eq!(run.security, [VncSecurity::EncryptedVerified], "{:?}", run.statuses);
+    assert_eq!(run.statuses.iter().filter(|s| s.contains("trying again")).count(), 1, "{:?}", run.statuses);
 }
 
 /// Type 36 carries SRP when the Mac does not list 33.
