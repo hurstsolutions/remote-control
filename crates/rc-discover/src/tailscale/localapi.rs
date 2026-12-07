@@ -1,5 +1,6 @@
-//! Fallback for macOS: read the status from the Tailscale app's local API, the way its own command
-//! line does, when running the app's bundled binary gives no readable status.
+//! macOS: read the status from the Tailscale app's local API, the way its own command line does.
+//! Tried before any command line client, because the app's bundled binary does not act as one
+//! when another app starts it.
 //!
 //! The macOS app (standalone or App Store) serves the local API on 127.0.0.1 and leaves the port
 //! and a per-boot token where processes of the same user can read them:

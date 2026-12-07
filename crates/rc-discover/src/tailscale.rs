@@ -124,7 +124,11 @@ pub fn candidate_paths() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale"]
+        // Not the app bundle's own binary (`Tailscale.app/Contents/MacOS/Tailscale`): started by
+        // another app it tries to open a second copy of the Tailscale GUI instead of acting as a
+        // command line ("Cannot run Tailscale GUI. Another instance is already running."), and
+        // could launch the GUI when Tailscale is closed. The app is read through its local API.
+        ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale"]
             .into_iter()
             .map(PathBuf::from)
             .collect()
@@ -313,10 +317,10 @@ static CACHE: StatusCache = StatusCache::new();
 pub async fn status() -> TailscaleStatus {
     let candidates = candidate_paths();
     #[cfg(target_os = "macos")]
-    let fallback = Some(localapi::Locations::macos());
+    let local_api = Some(localapi::Locations::macos());
     #[cfg(not(target_os = "macos"))]
-    let fallback = None;
-    CACHE.get(CACHE_TTL, || status_with_fallback(&candidates, RunLimits::default(), fallback.as_ref())).await
+    let local_api = None;
+    CACHE.get(CACHE_TTL, || status_with_local_api(&candidates, RunLimits::default(), local_api.as_ref())).await
 }
 
 /// What the last status said, for logging changes only.
@@ -347,26 +351,25 @@ fn log_status(status: &TailscaleStatus) {
 
 /// [`status`] with the candidate paths and limits given (tests). Not cached.
 pub async fn status_with(candidates: &[PathBuf], limits: RunLimits) -> TailscaleStatus {
-    status_with_fallback(candidates, limits, None).await
+    status_with_local_api(candidates, limits, None).await
 }
 
-/// [`status_with`], then, if that gave no usable status for a reason the local API could get
-/// around, the local API at the given locations (macOS). Not cached.
-pub async fn status_with_fallback(
+/// The local API at the given locations first (macOS), then, if it gave no readable status, the
+/// command line client at `candidates` as in [`status_with`]. The local API's status carries the
+/// same backend state (logged out, stopped) as the command line's. Not cached.
+pub async fn status_with_local_api(
     candidates: &[PathBuf],
     limits: RunLimits,
-    fallback: Option<&localapi::Locations>,
+    local_api: Option<&localapi::Locations>,
 ) -> TailscaleStatus {
-    let mut status = read_status(candidates, limits).await;
-    if let Some(locations) = fallback {
-        // Logged out or turned off is a real answer; anything else may be the app's binary not
-        // acting as a command line when another app starts it.
-        if matches!(status.reason, Some(Reason::Error | Reason::NotInstalled | Reason::NotRunning)) {
-            if let Some(better) = read_local_api(locations, limits).await {
-                status = better;
-            }
-        }
-    }
+    let from_api = match local_api {
+        Some(locations) => read_local_api(locations, limits).await,
+        None => None,
+    };
+    let status = match from_api {
+        Some(status) => status,
+        None => read_status(candidates, limits).await,
+    };
     log_status(&status);
     status
 }
@@ -380,7 +383,8 @@ async fn read_local_api(locations: &localapi::Locations, limits: RunLimits) -> O
     match localapi::fetch_status(&endpoint, limits.timeout, limits.max_stdout).await {
         Ok(body) => match parse_status(&body) {
             Some(status) => {
-                tracing::info!(port = endpoint.port, "tailscale: status read through the app's local API");
+                // Every poll comes here on macOS; `log_status` reports changes at info.
+                tracing::debug!(port = endpoint.port, "tailscale: status read through the app's local API");
                 Some(status)
             }
             None => {
@@ -801,14 +805,14 @@ mod tests {
         ok.extend_from_slice(FIXTURE.as_bytes());
         let port = serve(ok).await;
         std::fs::write(dir.join(format!("sameuserproof-{port}-tok")), "").unwrap();
-        let status = status_with_fallback(&[], RunLimits::default(), Some(&locations)).await;
+        let status = status_with_local_api(&[], RunLimits::default(), Some(&locations)).await;
         assert!(status.available, "{status:?}");
         assert_eq!(status.devices.len(), 9);
         std::fs::remove_file(dir.join(format!("sameuserproof-{port}-tok"))).unwrap();
 
         let port = serve(b"HTTP/1.0 403 Forbidden\r\n\r\n".to_vec()).await;
         std::fs::write(dir.join(format!("sameuserproof-{port}-tok")), "").unwrap();
-        let status = status_with_fallback(&[], RunLimits::default(), Some(&locations)).await;
+        let status = status_with_local_api(&[], RunLimits::default(), Some(&locations)).await;
         assert_eq!(status.reason, Some(Reason::NotInstalled));
         // Without a fallback (Windows, Linux) nothing is tried.
         assert_eq!(status_with(&[], RunLimits::default()).await.reason, Some(Reason::NotInstalled));
