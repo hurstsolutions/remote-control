@@ -30,7 +30,7 @@ const MAX_COMPRESSED: u32 = 128 * 1024 * 1024;
 /// from the image size before any output-size limit applies, so the size is checked first.
 /// (The other decoders work in rows or 64x64 tiles and clip to the framebuffer, so their buffers
 /// stay small whatever size a rectangle claims.)
-const MAX_JPEG_PIXELS: usize = 4096 * 4096;
+const MAX_JPEG_PIXELS: usize = 8192 * 4608; // an 8K screen (7680x4320) in one rectangle
 
 pub(crate) fn encoding_name(enc: i32) -> &'static str {
     match enc {

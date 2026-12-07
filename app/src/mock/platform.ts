@@ -991,6 +991,8 @@ const mockApi: Api = {
     note(`disconnect ${sessionId}`);
     return Promise.resolve();
   },
+  // The mock sends frames on timers, never faster than the page paints: nothing to pause.
+  framesPainted: (_sessionId: string, _bytes: number) => Promise.resolve(),
   listSubnets: () => delay(subnets.map((s) => ({ ...s }))),
   saveSubnets: async (list: Subnet[]) => {
     await delay(null);

@@ -6,6 +6,7 @@ import { formatFingerprint, identityCheckSteps, identityKindOf } from "../finger
 import type { ChannelMessage, Connection, IdentityKind, IdentityMismatch, SessionError, SessionEvent, SessionInput } from "../ipc";
 import { copyLogButton } from "../logs";
 import { isMac, type Platform } from "../platform";
+import { PaintAcks } from "../remote/acks";
 import { ClipboardSync } from "../remote/clipboard";
 import { remoteSizeForViewport, type DisplayMode } from "../remote/geometry";
 import { InputController } from "../remote/input";
@@ -130,6 +131,8 @@ export class SessionView {
   /** Bumped for every connect attempt; messages from older attempts are ignored. */
   private attempt = 0;
   private sessionId: string | null = null;
+  /** Painted-bytes reports for the current attempt. */
+  private acks: PaintAcks | null = null;
   private resizeTimer = 0;
   private hintTimer = 0;
   private requestedSize: { width: number; height: number } | null = null;
@@ -283,6 +286,8 @@ export class SessionView {
         : FALLBACK_SIZE;
     this.requestedSize = size;
     const api = this.host.platform.api;
+    const acks = new PaintAcks((sessionId, bytes) => api.framesPainted(sessionId, bytes));
+    this.acks = acks;
     try {
       const sessionId = await api.connect(
         {
@@ -303,6 +308,7 @@ export class SessionView {
         return;
       }
       this.sessionId = sessionId;
+      acks.start(sessionId);
       if (this.state === "connected" && this.host.isActive(this)) void this.clipboard.pushLocal();
     } catch (raw) {
       if (attempt !== this.attempt) return;
@@ -343,6 +349,7 @@ export class SessionView {
     if (attempt !== this.attempt) return;
     if (message instanceof ArrayBuffer) {
       this.screen.paint(message);
+      this.acks?.painted(message.byteLength);
       return;
     }
     this.onEvent(message);
@@ -402,6 +409,7 @@ export class SessionView {
       case "closed":
         this.attempt++;
         this.sessionId = null;
+        this.stopAcks();
         this.stopInput();
         this.setState("closed");
         if (event.error) this.showError(event.error);
@@ -416,12 +424,18 @@ export class SessionView {
   private endSession(): void {
     this.attempt++;
     window.clearTimeout(this.resizeTimer);
+    this.stopAcks();
     this.stopInput();
     const sessionId = this.sessionId;
     this.sessionId = null;
     if (sessionId !== null) {
       this.host.platform.api.disconnect(sessionId).catch((error: unknown) => console.warn("disconnect failed", error));
     }
+  }
+
+  private stopAcks(): void {
+    this.acks?.stop();
+    this.acks = null;
   }
 
   private stopInput(): void {

@@ -71,13 +71,17 @@ where
             return Err(e.to_string());
         }
     };
+    let mut good_raw = Vec::new();
     let (kept, leftovers): (Vec<U>, Vec<u8>) = match serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
         Ok(values) => {
             let mut kept = Vec::with_capacity(values.len());
             let mut bad = Vec::new();
             for value in values {
                 match T::deserialize(&value).ok().and_then(&mut accept) {
-                    Some(item) => kept.push(item),
+                    Some(item) => {
+                        kept.push(item);
+                        good_raw.push(value);
+                    }
                     None => bad.push(value),
                 }
             }
@@ -100,6 +104,12 @@ where
             return Err(format!("some entries are unreadable and could not be kept aside: {error}"));
         }
         tracing::warn!(backup = %backup.display(), kept = kept.len(), "some saved {what} are unreadable; they were kept aside");
+        // Leave only the readable entries in the file, so the next start doesn't make another
+        // backup of the same entries. The bad ones are safe in the backup by now.
+        let rewritten = serde_json::to_vec_pretty(&good_raw).map_err(|e| e.to_string())?;
+        if let Err(error) = write_atomic(path, &rewritten) {
+            tracing::warn!(%error, path = %path.display(), "cannot rewrite the {what} file without the unreadable entries");
+        }
     }
     Ok(kept)
 }

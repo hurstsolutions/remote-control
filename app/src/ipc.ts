@@ -299,6 +299,12 @@ export const api = {
   },
   sendInput: (sessionId: string, input: SessionInput) => invoke<void>("send_input", { sessionId, input }),
   disconnect: (sessionId: string) => invoke<void>("disconnect", { sessionId }),
+  /**
+   * The window painted `bytes` of binary frame messages (their full byteLength) from this session.
+   * The backend pauses frames while more than 16 MB is unpainted, and closes a session whose window
+   * reports nothing for 30 s while paused. Unknown sessions are ignored.
+   */
+  framesPainted: (sessionId: string, bytes: number) => invoke<void>("frames_painted", { sessionId, bytes }),
   listSubnets: () => invoke<Subnet[]>("list_subnets"),
   /** Replace the saved list. Resolves with it as saved (normalized), rejects with a message. */
   saveSubnets: (subnets: Subnet[]) => invoke<Subnet[]>("save_subnets", { subnets }),

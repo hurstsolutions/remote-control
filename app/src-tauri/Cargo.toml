@@ -33,3 +33,7 @@ tauri-plugin-opener = "2"
 if-addrs = "0.15"
 # Wipes app-layer password copies (already used by the rc-* crates).
 zeroize = "1"
+
+[dev-dependencies]
+# Paused clock for the frame backpressure timeout tests (no extra crates).
+tokio = { workspace = true, features = ["test-util"] }

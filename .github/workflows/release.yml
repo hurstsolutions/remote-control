@@ -136,6 +136,17 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Only publish commits that are on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # A version tag can point at any commit; publish only if main contains it.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          case "$status" in
+            identical|behind) echo "commit $GITHUB_SHA is on main" ;;
+            *) echo "::error::commit $GITHUB_SHA is not on main (compare status: $status)"; exit 1 ;;
+          esac
       - name: Download installers
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

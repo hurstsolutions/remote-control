@@ -1,6 +1,7 @@
 //! Tauri side of RemoteControl. The contract with the web UI is `app/src/ipc.ts`.
 
 mod discover;
+mod flow;
 mod logging;
 mod private_fs;
 mod secrets;
@@ -9,7 +10,7 @@ mod store;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use rc_types::{
@@ -23,10 +24,15 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
+use crate::flow::{FrameFlow, Wait};
 use crate::store::{Connection, Protocol, Store};
 
 /// Stop adding frames to one window message beyond this many bytes.
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// After a session is told to close, how long the pump keeps draining its events for the final
+/// `Closed` before dropping the session itself. Longer than the RDP log-off grace (3 s).
+const CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct AppState {
     store: Mutex<Store>,
@@ -42,6 +48,8 @@ struct LiveSession {
     share_clipboard: bool,
     /// Keeps "local clipboard not sent" from filling the log.
     clipboard_log: LogLimiter,
+    /// Frame bytes in flight to the window; shared with the session's pump.
+    flow: Arc<FrameFlow>,
 }
 
 /// Logs the first of a repeated message, then at most once per [`LogLimiter::INTERVAL`] with the
@@ -182,7 +190,9 @@ fn decide_save(existing: Option<&Connection>, incoming: &Connection) -> SaveDeci
         None => SaveDecision {
             pinned_identity: None,
             srp_seen: false,
-            allow_older_mac_sign_in: incoming.allow_older_mac_sign_in,
+            // An id we don't know (deleted while its editor was open): the opt-in was given for
+            // whatever it pointed at then, so it starts off.
+            allow_older_mac_sign_in: incoming.id.is_empty() && incoming.allow_older_mac_sign_in,
             clear_password: !incoming.id.is_empty(),
         },
     }
@@ -253,6 +263,10 @@ fn normalize_connection(connection: &mut Connection) -> Result<(), UiError> {
 fn save_connection(state: State<'_, AppState>, mut connection: Connection) -> Result<SavedConnection, UiError> {
     normalize_connection(&mut connection)?;
     let mut store = lock(&state.store);
+    // Refuse before touching the keychain: nothing is saved, so nothing may be removed.
+    if let Some(message) = store.unreadable_message() {
+        return Err(UiError::other(message));
+    }
     let existing = store.get(&connection.id).filter(|_| !connection.id.is_empty());
     let decision = decide_save(existing.as_ref(), &connection);
     if connection.id.is_empty() {
@@ -279,6 +293,9 @@ fn save_connection(state: State<'_, AppState>, mut connection: Connection) -> Re
 // Keychain and file syncs: off the main thread.
 #[tauri::command(async)]
 fn delete_connection(state: State<'_, AppState>, id: String) -> Result<(), UiError> {
+    if let Some(message) = lock(&state.store).unreadable_message() {
+        return Err(UiError::other(message));
+    }
     // A password left behind is harmless: it is bound to this connection's target, and a new
     // connection never reuses the id without clearing it first.
     if let Err(error) = secrets::delete(&id) {
@@ -431,12 +448,14 @@ fn connect(
     );
 
     let (io, handle) = session_channels();
+    let flow = Arc::new(FrameFlow::default());
     lock(&state.sessions).insert(
         session_id.clone(),
         LiveSession {
             input: handle.input.clone(),
             share_clipboard: connection.share_clipboard,
             clipboard_log: LogLimiter::default(),
+            flow: flow.clone(),
         },
     );
 
@@ -474,6 +493,10 @@ fn connect(
         password_to_save,
         channel: events,
         clipboard_log: LogLimiter::default(),
+        flow,
+        behind_log: LogLimiter::default(),
+        close_error: None,
+        close_deadline: None,
     };
     tauri::async_runtime::spawn(pump.run(handle));
 
@@ -825,6 +848,14 @@ struct Pump {
     channel: Channel<InvokeResponseBody>,
     /// Keeps "remote clipboard ignored" from filling the log.
     clipboard_log: LogLimiter,
+    /// Frame bytes sent to the window and not yet painted; see [`flow`].
+    flow: Arc<FrameFlow>,
+    /// Keeps "the window is behind" from filling the log.
+    behind_log: LogLimiter,
+    /// Why the app itself closed the session, reported in place of a clean close.
+    close_error: Option<SessionError>,
+    /// Set once closing: when to stop waiting for the backend's `Closed`.
+    close_deadline: Option<tokio::time::Instant>,
 }
 
 /// The pin to store once the sign-in succeeded, if any. `current` is the stored connection now.
@@ -876,15 +907,15 @@ impl Pump {
         loop {
             let event = match pending.take() {
                 Some(event) => event,
-                None => match handle.events.recv().await {
-                    Some(event) => event,
-                    None => SessionEvent::Closed {
-                        error: Some(SessionError::new(ErrorKind::Other, "the session ended unexpectedly")),
-                    },
-                },
+                None => self.next_event(&mut handle).await,
             };
 
             let sent = match event {
+                SessionEvent::Frame { .. } if self.flow.is_closing() => {
+                    // Closing: the window no longer wants frames. Keep draining so a backend
+                    // blocked on a full event channel gets to its Close.
+                    true
+                }
                 SessionEvent::Frame { x, y, w, h, rgba } => {
                     // Pack every frame that is already waiting into one message: a burst of small
                     // rectangles costs one trip to the window instead of dozens.
@@ -900,9 +931,15 @@ impl Pump {
                             Err(_) => break,
                         }
                     }
-                    self.channel.send(InvokeResponseBody::Raw(batch)).is_ok()
+                    let bytes = batch.len() as u64;
+                    let sent = self.channel.send(InvokeResponseBody::Raw(batch)).is_ok();
+                    if sent {
+                        self.flow.sent(bytes);
+                    }
+                    sent
                 }
                 SessionEvent::Closed { error } => {
+                    let error = error.or_else(|| self.close_error.take());
                     info!(session = %self.session_id, error = ?error, "session closed");
                     let error = error.as_ref().map(UiError::from);
                     let _ = self.send_json(serde_json::json!({ "type": "closed", "error": error }));
@@ -943,6 +980,85 @@ impl Pump {
         }
         let state = self.app.state::<AppState>();
         lock(&state.sessions).remove(&self.session_id);
+    }
+
+    /// The next event from the session. Waits first while the window is too far behind. Once
+    /// closing, drains for at most [`CLOSE_DRAIN`] and then ends the session itself.
+    async fn next_event(&mut self, handle: &mut SessionHandle) -> SessionEvent {
+        if !self.flow.is_closing() {
+            self.wait_for_window().await;
+        }
+        let received = if self.flow.is_closing() {
+            let deadline = *self.close_deadline.get_or_insert_with(|| tokio::time::Instant::now() + CLOSE_DRAIN);
+            match tokio::time::timeout_at(deadline, handle.events.recv()).await {
+                Ok(received) => received,
+                Err(_) => {
+                    warn!(
+                        session = %self.session_id,
+                        seconds = CLOSE_DRAIN.as_secs(),
+                        "the session did not end in time after closing; dropping it"
+                    );
+                    return SessionEvent::Closed { error: self.close_error.take() };
+                }
+            }
+        } else {
+            handle.events.recv().await
+        };
+        received.unwrap_or_else(|| SessionEvent::Closed {
+            error: Some(SessionError::new(ErrorKind::Other, "the session ended unexpectedly")),
+        })
+    }
+
+    /// While the window has too many unpainted frame bytes, take nothing more from the session:
+    /// its bounded event channel fills and the backend stops reading from the server, for as long
+    /// as it takes (a minimized window may draw nothing for minutes).
+    async fn wait_for_window(&mut self) {
+        if !self.flow.must_wait() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let logged = match self.behind_log.check(started) {
+            Some(skipped) => {
+                info!(
+                    session = %self.session_id,
+                    unpainted_mb = self.flow.outstanding() / (1024 * 1024),
+                    skipped,
+                    "the window is behind drawing the remote screen; pausing frames until it catches up"
+                );
+                true
+            }
+            None => false,
+        };
+        // A minimized or hidden window may stop drawing for a long time: stay paused (memory is
+        // bounded by the high-water mark plus the session's event channel) rather than end the
+        // session. Disconnect still works through `closing`.
+        let mut warned = false;
+        loop {
+            match self.flow.wait_until_caught_up(flow::ACK_TIMEOUT).await {
+                Wait::Ready => {
+                    if logged || warned {
+                        info!(
+                            session = %self.session_id,
+                            waited_ms = started.elapsed().as_millis() as u64,
+                            "the window caught up; resuming frames"
+                        );
+                    }
+                    return;
+                }
+                Wait::Closing => return,
+                Wait::Stalled => {
+                    if !warned {
+                        warned = true;
+                        info!(
+                            session = %self.session_id,
+                            seconds = flow::ACK_TIMEOUT.as_secs(),
+                            unpainted_mb = self.flow.outstanding() / (1024 * 1024),
+                            "the window has not drawn anything for a while (minimized?); frames stay paused"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn send_json(&self, value: serde_json::Value) -> bool {
@@ -1080,7 +1196,20 @@ fn send_input(state: State<'_, AppState>, session_id: String, input: SessionInpu
 #[tauri::command]
 fn disconnect(state: State<'_, AppState>, session_id: String) {
     if let Some(session) = lock(&state.sessions).get(&session_id) {
+        // Stops the pump forwarding (or waiting to forward) frames, so a backend blocked on its
+        // full event channel is drained and reaches the Close.
+        session.flow.close();
         let _ = session.input.send(SessionInput::Close);
+    }
+}
+
+/// The window painted `bytes` of binary frame messages from this session. Unknown sessions
+/// (already ended) are ignored.
+#[tauri::command]
+fn frames_painted(state: State<'_, AppState>, session_id: String, bytes: u64) {
+    let flow = lock(&state.sessions).get(&session_id).map(|session| session.flow.clone());
+    if let Some(flow) = flow {
+        flow.painted(bytes);
     }
 }
 
@@ -1387,6 +1516,7 @@ pub fn run() {
             connect,
             send_input,
             disconnect,
+            frames_painted,
             list_subnets,
             save_subnets,
             start_scan,
@@ -2030,6 +2160,9 @@ mod tests {
             decide_save(None, &unknown),
             SaveDecision { pinned_identity: None, srp_seen: false, allow_older_mac_sign_in: false, clear_password: true }
         );
+        // Deleted while its editor was open, then saved: the older-Mac opt-in does not survive.
+        let vanished = Connection { allow_older_mac_sign_in: true, ..conn("gone") };
+        assert!(!decide_save(None, &vanished).allow_older_mac_sign_in);
         // An existing connection: the stored pin wins over whatever the caller sent.
         let existing = Connection { pinned_identity: None, ..conn("a") };
         let incoming = Connection { pinned_identity: Some("bb".repeat(32)), ..existing.clone() };

@@ -115,40 +115,54 @@ impl Store {
 
     /// Insert or replace by id.
     pub fn upsert(&mut self, connection: Connection) -> Result<(), String> {
-        match self.connections.iter_mut().find(|c| c.id == connection.id) {
+        self.change(|list| match list.iter_mut().find(|c| c.id == connection.id) {
             Some(existing) => *existing = connection,
-            None => self.connections.push(connection),
-        }
-        self.save()
+            None => list.push(connection),
+        })
     }
 
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
-        self.connections.retain(|c| c.id != id);
-        self.save()
+        self.change(|list| list.retain(|c| c.id != id))
     }
 
     pub fn set_pin(&mut self, id: &str, pin: Option<String>) -> Result<(), String> {
-        if let Some(connection) = self.connections.iter_mut().find(|c| c.id == id) {
-            connection.pinned_identity = pin;
-            self.save()?;
+        if self.get(id).is_none() {
+            return Ok(());
         }
-        Ok(())
+        self.change(|list| {
+            if let Some(connection) = list.iter_mut().find(|c| c.id == id) {
+                connection.pinned_identity = pin;
+            }
+        })
     }
 
     pub fn set_srp_seen(&mut self, id: &str) -> Result<(), String> {
-        if let Some(connection) = self.connections.iter_mut().find(|c| c.id == id) {
-            connection.srp_seen = true;
-            self.save()?;
+        if self.get(id).is_none() {
+            return Ok(());
         }
+        self.change(|list| {
+            if let Some(connection) = list.iter_mut().find(|c| c.id == id) {
+                connection.srp_seen = true;
+            }
+        })
+    }
+
+    /// Apply `edit` to a copy and keep it only once it is on disk: a refused or failed save
+    /// leaves what the app uses exactly as it was.
+    fn change(&mut self, edit: impl FnOnce(&mut Vec<Connection>)) -> Result<(), String> {
+        let mut next = self.connections.clone();
+        edit(&mut next);
+        self.save(&next)?;
+        self.connections = next;
         Ok(())
     }
 
-    fn save(&self) -> Result<(), String> {
+    fn save(&self, connections: &[Connection]) -> Result<(), String> {
         if let Some(message) = self.unreadable_message() {
             tracing::error!("{message}");
             return Err(message);
         }
-        let json = serde_json::to_vec_pretty(&self.connections).map_err(|e| e.to_string())?;
+        let json = serde_json::to_vec_pretty(connections).map_err(|e| e.to_string())?;
         private_fs::write_atomic(&self.path, &json)
     }
 }
@@ -224,6 +238,15 @@ mod tests {
             .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("connections.json.corrupt-"))
             .expect("leftovers kept");
         assert!(std::fs::read_to_string(backup).unwrap().contains("telnet"));
+        // The bad entry left the file, so loading again makes no second backup.
+        let backups = |dir: &std::path::Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("connections.json.corrupt-"))
+                .count()
+        };
+        assert_eq!(Store::load(path.clone()).list().len(), 2);
+        assert_eq!(backups(&dir), 1);
 
         // A path that cannot be read as a file: read-only, saves refused, nothing written.
         let blocked = dir.join("blocked.json");
@@ -231,6 +254,7 @@ mod tests {
         let mut store = Store::load(blocked.clone());
         let error = store.upsert(sample("x")).unwrap_err();
         assert!(error.contains("not saving so it isn't overwritten"), "{error}");
+        assert!(store.list().is_empty(), "a refused save changes nothing in memory either");
         assert!(store.unreadable_message().is_some());
         assert!(blocked.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
